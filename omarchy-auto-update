@@ -1,0 +1,1201 @@
+#!/usr/bin/env python3
+"""Opt-in scheduled and safe omarchy-update helper CLI and systemd timer generator."""
+
+from __future__ import annotations
+
+import argparse
+import fcntl
+import json
+import os
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+VERSION = "1.0.0"
+VALID_MODES = ("notify-only", "download-only", "auto-apply")
+VALID_SNAPSHOT_TOOLS = ("auto", "snapper", "btrfs")
+SERVICE_NAME = "omarchy-auto-update.service"
+TIMER_NAME = "omarchy-auto-update.timer"
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "enabled": True,
+    "mode": "notify-only",
+    "schedule": "*-*-* 03:30:00",
+    "randomized_delay": "15m",
+    "guard_battery": True,
+    "guard_metered": True,
+    "min_free_gb": 5.0,
+    "pre_snapshot": False,
+    "snapshot_tool": "auto",
+    "snapshot_root": "/",
+    "snapshot_dir": "/.snapshots",
+    "notify": True,
+}
+
+
+def xdg_config_home() -> Path:
+    return Path(os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config"))
+
+
+def xdg_state_home() -> Path:
+    return Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state"))
+
+
+def config_path() -> Path:
+    return xdg_config_home() / "omarchy" / "auto-update.json"
+
+
+def state_dir() -> Path:
+    return xdg_state_home() / "omarchy-auto-update"
+
+
+def state_path() -> Path:
+    return state_dir() / "state.json"
+
+
+def history_path() -> Path:
+    return state_dir() / "history.jsonl"
+
+
+def lock_path() -> Path:
+    return state_dir() / "run.lock"
+
+
+def systemd_user_dir() -> Path:
+    return xdg_config_home() / "systemd" / "user"
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def parse_bool(raw: Any) -> bool:
+    if isinstance(raw, bool):
+        return raw
+    text = str(raw).strip().lower()
+    if text in {"1", "true", "yes", "on"}:
+        return True
+    if text in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError(f"Invalid boolean value: {raw!r}")
+
+
+def sanitize_config(raw: dict[str, Any]) -> dict[str, Any]:
+    cfg = dict(DEFAULT_CONFIG)
+    if not isinstance(raw, dict):
+        return cfg
+
+    for bool_key in ("enabled", "guard_battery", "guard_metered", "pre_snapshot", "notify"):
+        if bool_key in raw:
+            try:
+                cfg[bool_key] = parse_bool(raw[bool_key])
+            except ValueError:
+                pass
+
+    if raw.get("mode") in VALID_MODES:
+        cfg["mode"] = raw["mode"]
+
+    if raw.get("snapshot_tool") in VALID_SNAPSHOT_TOOLS:
+        cfg["snapshot_tool"] = raw["snapshot_tool"]
+
+    for str_key in ("schedule", "randomized_delay", "snapshot_root", "snapshot_dir"):
+        val = raw.get(str_key)
+        if isinstance(val, str) and val.strip() and "\n" not in val and "\r" not in val:
+            cfg[str_key] = val.strip()
+
+    if "min_free_gb" in raw:
+        try:
+            val = float(raw["min_free_gb"])
+            if 0.0 <= val <= 10000.0:
+                cfg["min_free_gb"] = round(val, 2)
+        except (TypeError, ValueError):
+            pass
+
+    return cfg
+
+
+def load_config() -> dict[str, Any]:
+    path = config_path()
+    if not path.is_file():
+        return dict(DEFAULT_CONFIG)
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return sanitize_config(data)
+    except (OSError, json.JSONDecodeError):
+        return dict(DEFAULT_CONFIG)
+
+
+def save_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    clean = sanitize_config(cfg)
+    atomic_write_json(config_path(), clean)
+    return clean
+
+
+def load_state() -> dict[str, Any]:
+    path = state_path()
+    if not path.is_file():
+        return {}
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_state(state: dict[str, Any]) -> None:
+    atomic_write_json(state_path(), state)
+
+
+def append_history(entry: dict[str, Any]) -> None:
+    path = history_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(entry, sort_keys=True, separators=(",", ":")) + "\n"
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(line)
+        handle.flush()
+
+
+def read_history(limit: int = 10) -> list[dict[str, Any]]:
+    path = history_path()
+    if not path.is_file():
+        return []
+    entries: list[dict[str, Any]] = []
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                    if isinstance(obj, dict):
+                        entries.append(obj)
+                except json.JSONDecodeError:
+                    continue
+    except OSError:
+        return []
+    if limit > 0:
+        entries = entries[-limit:]
+    entries.reverse()
+    return entries
+
+
+def run_argv(argv: list[str], timeout: int = 120) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        argv,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def env_argv(env_var: str) -> list[str] | None:
+    raw = os.environ.get(env_var, "").strip()
+    if not raw:
+        return None
+    return shlex.split(raw)
+
+
+def check_battery_guard(enabled: bool) -> dict[str, Any]:
+    if not enabled:
+        return {"passed": True, "enabled": False, "detail": "Battery guard disabled"}
+
+    supply_dir = Path(os.environ.get("OMARCHY_AUTO_UPDATE_POWER_SUPPLY_DIR", "/sys/class/power_supply"))
+    if not supply_dir.is_dir():
+        return {"passed": True, "enabled": True, "detail": "No power supply sysfs (assumed AC)"}
+
+    ac_online = False
+    battery_discharging = False
+    found_battery = False
+
+    try:
+        entries = sorted(supply_dir.iterdir())
+    except OSError:
+        return {"passed": True, "enabled": True, "detail": "Unable to read power supplies (assumed AC)"}
+
+    for entry in entries:
+        type_file = entry / "type"
+        if not type_file.is_file():
+            continue
+        try:
+            supply_type = type_file.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+
+        if supply_type in {"Mains", "USB", "USB_PD", "USB_C"}:
+            online_file = entry / "online"
+            try:
+                if online_file.is_file() and online_file.read_text(encoding="utf-8").strip() == "1":
+                    ac_online = True
+            except OSError:
+                pass
+        elif supply_type == "Battery":
+            found_battery = True
+            status_file = entry / "status"
+            try:
+                status = status_file.read_text(encoding="utf-8").strip().lower() if status_file.is_file() else ""
+                if status == "discharging":
+                    battery_discharging = True
+            except OSError:
+                pass
+
+    if ac_online:
+        return {"passed": True, "enabled": True, "detail": "AC power connected"}
+    if battery_discharging:
+        return {"passed": False, "enabled": True, "detail": "Running on battery power"}
+    if found_battery:
+        return {"passed": True, "enabled": True, "detail": "Battery not discharging"}
+    return {"passed": True, "enabled": True, "detail": "Desktop / AC power"}
+
+
+def check_metered_guard(enabled: bool) -> dict[str, Any]:
+    if not enabled:
+        return {"passed": True, "enabled": False, "detail": "Metered guard disabled"}
+
+    custom_cmd = env_argv("OMARCHY_AUTO_UPDATE_NMCLI_CMD")
+    if custom_cmd is not None:
+        cmd = custom_cmd
+    else:
+        nmcli = shutil.which("nmcli")
+        if not nmcli:
+            return {"passed": True, "enabled": True, "detail": "nmcli not available (assumed unmetered)"}
+        cmd = [nmcli, "-t", "-f", "GENERAL.METERED", "dev", "show"]
+
+    try:
+        proc = run_argv(cmd, timeout=10)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return {"passed": True, "enabled": True, "detail": f"NetworkManager check unavailable ({exc})"}
+
+    if proc.returncode != 0:
+        return {"passed": True, "enabled": True, "detail": "NetworkManager not active (assumed unmetered)"}
+
+    for line in proc.stdout.splitlines():
+        val = line.split(":", 1)[-1].strip().lower()
+        if val.startswith("yes"):
+            return {"passed": False, "enabled": True, "detail": f"Metered network detected ({val})"}
+
+    return {"passed": True, "enabled": True, "detail": "Unmetered network"}
+
+
+def check_disk_guard(min_free_gb: float) -> dict[str, Any]:
+    target = os.environ.get("OMARCHY_AUTO_UPDATE_DISK_PATH", "/")
+    override_gb = os.environ.get("OMARCHY_AUTO_UPDATE_FREE_GB")
+    if override_gb is not None:
+        try:
+            free_gb = float(override_gb)
+        except ValueError:
+            free_gb = 0.0
+    else:
+        try:
+            st = os.statvfs(target)
+            free_gb = (st.f_bavail * st.f_frsize) / (1024 ** 3)
+        except OSError as exc:
+            return {
+                "passed": False,
+                "enabled": True,
+                "free_gb": 0.0,
+                "min_free_gb": min_free_gb,
+                "detail": f"Failed to inspect disk space on {target}: {exc}",
+            }
+
+    free_gb_rounded = round(free_gb, 2)
+    if free_gb < min_free_gb:
+        return {
+            "passed": False,
+            "enabled": True,
+            "free_gb": free_gb_rounded,
+            "min_free_gb": min_free_gb,
+            "detail": f"Low disk space: {free_gb_rounded:.1f} GB free (< {min_free_gb:.1f} GB required)",
+        }
+    return {
+        "passed": True,
+        "enabled": True,
+        "free_gb": free_gb_rounded,
+        "min_free_gb": min_free_gb,
+        "detail": f"{free_gb_rounded:.1f} GB free (>= {min_free_gb:.1f} GB)",
+    }
+
+
+def evaluate_guards(cfg: dict[str, Any]) -> tuple[bool, dict[str, Any], list[str]]:
+    battery = check_battery_guard(bool(cfg["guard_battery"]))
+    metered = check_metered_guard(bool(cfg["guard_metered"]))
+    disk = check_disk_guard(float(cfg["min_free_gb"]))
+
+    guards = {
+        "battery": battery,
+        "metered": metered,
+        "disk": disk,
+    }
+    reasons = [g["detail"] for g in (battery, metered, disk) if not g["passed"]]
+    return (len(reasons) == 0, guards, reasons)
+
+
+def check_pending_updates() -> tuple[int, list[str], str, str | None]:
+    custom_cmd = env_argv("OMARCHY_AUTO_UPDATE_CHECK_CMD")
+    if custom_cmd is not None:
+        cmd = custom_cmd
+        source = "custom"
+    elif shutil.which("checkupdates"):
+        cmd = [shutil.which("checkupdates") or "checkupdates"]
+        source = "checkupdates"
+    elif shutil.which("pacman"):
+        cmd = [shutil.which("pacman") or "pacman", "-Qu"]
+        source = "pacman"
+    else:
+        return (0, [], "none", "Neither checkupdates nor pacman is installed")
+
+    try:
+        proc = run_argv(cmd, timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return (0, [], source, str(exc))
+
+    # checkupdates returns 2 when no updates are available; pacman -Qu returns 1 when up to date.
+    if proc.returncode == 0:
+        pkgs = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+        return (len(pkgs), pkgs, source, None)
+    if (source == "checkupdates" and proc.returncode == 2) or (source == "pacman" and proc.returncode == 1):
+        return (0, [], source, None)
+
+    err = proc.stderr.strip() or proc.stdout.strip() or f"Command exited with code {proc.returncode}"
+    return (0, [], source, err)
+
+
+def create_pre_snapshot(cfg: dict[str, Any], dry_run: bool = False) -> tuple[bool, str | None, str]:
+    tool_pref = cfg.get("snapshot_tool", "auto")
+    custom_cmd = env_argv("OMARCHY_AUTO_UPDATE_SNAPSHOT_CMD")
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+
+    if custom_cmd is not None:
+        cmd = custom_cmd
+        tool_name = "custom"
+    else:
+        snapper_bin = shutil.which("snapper")
+        btrfs_bin = shutil.which("btrfs")
+        if tool_pref == "snapper" or (tool_pref == "auto" and snapper_bin):
+            if not snapper_bin:
+                return (False, None, "snapper is not installed")
+            cmd = [
+                snapper_bin,
+                "create",
+                "--type",
+                "pre",
+                "--cleanup-algorithm",
+                "number",
+                "--print-number",
+                "--description",
+                "omarchy-auto-update",
+            ]
+            if os.geteuid() != 0 and shutil.which("sudo"):
+                cmd = [shutil.which("sudo") or "sudo", "-n", *cmd]
+            tool_name = "snapper"
+        elif tool_pref == "btrfs" or (tool_pref == "auto" and btrfs_bin):
+            if not btrfs_bin:
+                return (False, None, "btrfs is not installed")
+            dest = f"{cfg['snapshot_dir'].rstrip('/')}/omarchy-auto-update-{ts}"
+            cmd = [btrfs_bin, "subvolume", "snapshot", "-r", cfg["snapshot_root"], dest]
+            if os.geteuid() != 0 and shutil.which("sudo"):
+                cmd = [shutil.which("sudo") or "sudo", "-n", *cmd]
+            tool_name = "btrfs"
+        else:
+            return (False, None, "No snapshot tool found (install snapper or btrfs-progs)")
+
+    if dry_run:
+        return (True, f"dry-run-{tool_name}-{ts}", f"Dry run: would create {tool_name} snapshot")
+
+    try:
+        proc = run_argv(cmd, timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return (False, None, f"Snapshot command failed: {exc}")
+
+    if proc.returncode != 0:
+        err = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        return (False, None, f"Pre-update snapshot failed ({tool_name}): {err}")
+
+    snap_id = proc.stdout.strip().splitlines()[-1].strip() if proc.stdout.strip() else f"{tool_name}-{ts}"
+    return (True, snap_id, f"Created {tool_name} pre-update snapshot ({snap_id})")
+
+
+def send_notification(cfg: dict[str, Any], title: str, body: str, urgency: str = "normal") -> None:
+    if not cfg.get("notify", True):
+        return
+    if os.environ.get("OMARCHY_AUTO_UPDATE_NO_NOTIFY") == "1":
+        return
+
+    omarchy_notify = shutil.which("omarchy-notification-send")
+    notify_send = shutil.which("notify-send")
+    try:
+        if omarchy_notify:
+            run_argv([omarchy_notify, title, body], timeout=5)
+        elif notify_send:
+            run_argv([notify_send, "-a", "Omarchy Auto Update", "-u", urgency, title, body], timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def get_timer_status() -> dict[str, Any]:
+    service_file = systemd_user_dir() / SERVICE_NAME
+    timer_file = systemd_user_dir() / TIMER_NAME
+    installed = service_file.is_file() and timer_file.is_file()
+    info: dict[str, Any] = {
+        "installed": installed,
+        "active": False,
+        "enabled": False,
+        "next_run": None,
+        "service_path": str(service_file),
+        "timer_path": str(timer_file),
+    }
+
+    systemctl = shutil.which("systemctl")
+    if not systemctl or os.environ.get("OMARCHY_AUTO_UPDATE_NO_SYSTEMCTL") == "1":
+        return info
+
+    try:
+        active_proc = run_argv([systemctl, "--user", "is-active", TIMER_NAME], timeout=5)
+        info["active"] = active_proc.returncode == 0 and active_proc.stdout.strip() == "active"
+
+        enabled_proc = run_argv([systemctl, "--user", "is-enabled", TIMER_NAME], timeout=5)
+        info["enabled"] = enabled_proc.returncode == 0 and enabled_proc.stdout.strip() == "enabled"
+
+        next_proc = run_argv(
+            [systemctl, "--user", "show", TIMER_NAME, "-p", "NextElapseUSecRealtime", "--value"],
+            timeout=5,
+        )
+        next_val = next_proc.stdout.strip()
+        if next_proc.returncode == 0 and next_val and next_val.lower() not in {"n/a", "0"}:
+            info["next_run"] = next_val
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+    return info
+
+
+def render_systemd_units(cfg: dict[str, Any], executable: str) -> tuple[str, str]:
+    service_unit = (
+        "[Unit]\n"
+        "Description=Omarchy Auto Update runner\n"
+        "After=network-online.target\n"
+        "Wants=network-online.target\n"
+        "\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        f"ExecStart={executable} run --scheduled\n"
+        "Nice=10\n"
+        "IOSchedulingClass=idle\n"
+    )
+    timer_unit = (
+        "[Unit]\n"
+        "Description=Schedule Omarchy Auto Update checks\n"
+        "\n"
+        "[Timer]\n"
+        f"OnCalendar={cfg['schedule']}\n"
+        f"RandomizedDelaySec={cfg['randomized_delay']}\n"
+        "Persistent=true\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=timers.target\n"
+    )
+    return service_unit, timer_unit
+
+
+def build_status_payload(history_limit: int = 8) -> dict[str, Any]:
+    cfg = load_config()
+    st = load_state()
+    timer = get_timer_status()
+    recent = read_history(limit=history_limit)
+    last_run = st.get("last_run") or (recent[0] if recent else None)
+    pending_count = int(st.get("pending_count", 0))
+    next_run = timer.get("next_run") or (f"Schedule: {cfg['schedule']}" if cfg["enabled"] else "Paused")
+
+    tooltip_lines = [
+        f"Omarchy Auto Update ({'Enabled' if cfg['enabled'] else 'Paused'})",
+        f"Mode: {cfg['mode']}",
+        f"Pending updates: {pending_count}",
+        f"Next run: {next_run}",
+    ]
+    if last_run:
+        tooltip_lines.append(f"Last run: {last_run.get('status', 'unknown')} at {last_run.get('timestamp', 'never')}")
+    else:
+        tooltip_lines.append("Last run: never")
+
+    return {
+        "version": VERSION,
+        "enabled": cfg["enabled"],
+        "paused": not cfg["enabled"],
+        "mode": cfg["mode"],
+        "schedule": cfg["schedule"],
+        "randomized_delay": cfg["randomized_delay"],
+        "pending_count": pending_count,
+        "next_run": next_run,
+        "last_run": last_run,
+        "guards": {
+            "battery": cfg["guard_battery"],
+            "metered": cfg["guard_metered"],
+            "min_free_gb": cfg["min_free_gb"],
+            "pre_snapshot": cfg["pre_snapshot"],
+            "snapshot_tool": cfg["snapshot_tool"],
+        },
+        "timer": timer,
+        "history": recent,
+        "config_path": str(config_path()),
+        "history_path": str(history_path()),
+        "tooltip": "\n".join(tooltip_lines),
+    }
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    payload = build_status_payload(history_limit=args.history_limit)
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    state_label = "enabled" if payload["enabled"] else "paused"
+    print(f"Status:   {state_label}")
+    print(f"Mode:     {payload['mode']}")
+    print(f"Schedule: {payload['schedule']} (next: {payload['next_run']})")
+    print(f"Pending:  {payload['pending_count']} update(s)")
+    print(
+        f"Guards:   battery={'on' if payload['guards']['battery'] else 'off'}, "
+        f"metered={'on' if payload['guards']['metered'] else 'off'}, "
+        f"min_free_gb={payload['guards']['min_free_gb']}, "
+        f"pre_snapshot={'on' if payload['guards']['pre_snapshot'] else 'off'}"
+    )
+    if payload["last_run"]:
+        lr = payload["last_run"]
+        print(f"Last run: {lr.get('status')} at {lr.get('timestamp')} ({lr.get('message', '')})")
+    else:
+        print("Last run: never")
+    return 0
+
+
+def cmd_check(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    guards_ok, guards, reasons = evaluate_guards(cfg)
+    count, packages, source, err = check_pending_updates()
+    result = {
+        "timestamp": utc_now_iso(),
+        "guards_ok": guards_ok,
+        "guard_reasons": reasons,
+        "guards": guards,
+        "pending_count": count,
+        "packages": packages,
+        "source": source,
+        "error": err,
+    }
+    if args.json:
+        print(json.dumps(result, indent=2))
+    else:
+        print(f"Pending updates: {count} (source: {source})")
+        if err:
+            print(f"Check error: {err}")
+        for name, detail in guards.items():
+            mark = "PASS" if detail["passed"] else "FAIL"
+            print(f"Guard [{name}]: {mark} - {detail['detail']}")
+    return 0 if err is None else 1
+
+
+def execute_run(
+    cfg: dict[str, Any],
+    mode: str,
+    trigger: str,
+    force: bool = False,
+    dry_run: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    started = time.monotonic()
+    timestamp = utc_now_iso()
+    st = load_state()
+
+    if trigger == "scheduled" and not cfg["enabled"] and not force:
+        entry = {
+            "timestamp": timestamp,
+            "mode": mode,
+            "trigger": trigger,
+            "status": "skipped",
+            "pending_count": int(st.get("pending_count", 0)),
+            "guards": {},
+            "snapshot_id": None,
+            "dry_run": dry_run,
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            "message": "Schedule is paused",
+        }
+        append_history(entry)
+        st["last_run"] = entry
+        st["updated_at"] = timestamp
+        save_state(st)
+        return 0, entry
+
+    guards_ok, guards, reasons = evaluate_guards(cfg)
+    if not guards_ok and not force:
+        msg = "Skipped by safety guard: " + "; ".join(reasons)
+        entry = {
+            "timestamp": timestamp,
+            "mode": mode,
+            "trigger": trigger,
+            "status": "skipped",
+            "pending_count": int(st.get("pending_count", 0)),
+            "guards": guards,
+            "snapshot_id": None,
+            "dry_run": dry_run,
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            "message": msg,
+        }
+        append_history(entry)
+        st["last_run"] = entry
+        st["updated_at"] = timestamp
+        save_state(st)
+        return 0, entry
+
+    count, packages, source, check_err = check_pending_updates()
+    if check_err is not None:
+        entry = {
+            "timestamp": timestamp,
+            "mode": mode,
+            "trigger": trigger,
+            "status": "error",
+            "pending_count": int(st.get("pending_count", 0)),
+            "guards": guards,
+            "snapshot_id": None,
+            "dry_run": dry_run,
+            "duration_ms": int((time.monotonic() - started) * 1000),
+            "message": f"Update check failed ({source}): {check_err}",
+        }
+        append_history(entry)
+        st["last_run"] = entry
+        st["updated_at"] = timestamp
+        save_state(st)
+        return 1, entry
+
+    snapshot_id: str | None = None
+    status = "ok"
+    message = "System is up to date"
+    exit_code = 0
+
+    if count > 0:
+        if mode == "notify-only":
+            status = "updates_available"
+            message = f"{count} update(s) available"
+            if not dry_run:
+                send_notification(cfg, "Omarchy Updates Available", f"{count} package update(s) ready to install.")
+        elif mode == "download-only":
+            dl_cmd = env_argv("OMARCHY_AUTO_UPDATE_DOWNLOAD_CMD")
+            if dl_cmd is None:
+                pacman_bin = shutil.which("pacman") or "pacman"
+                dl_cmd = [pacman_bin, "-Syuw", "--noconfirm"]
+                if os.geteuid() != 0 and shutil.which("sudo"):
+                    dl_cmd = [shutil.which("sudo") or "sudo", "-n", *dl_cmd]
+            if dry_run:
+                status = "downloaded"
+                message = f"Dry run: would pre-download {count} update(s)"
+            else:
+                try:
+                    proc = run_argv(dl_cmd, timeout=600)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    status = "error"
+                    message = f"Pre-download failed: {exc}"
+                    exit_code = 1
+                else:
+                    if proc.returncode == 0:
+                        status = "downloaded"
+                        message = f"Pre-downloaded {count} update(s)"
+                        send_notification(
+                            cfg,
+                            "Omarchy Updates Downloaded",
+                            f"Pre-downloaded {count} update(s). Run omarchy-update when ready.",
+                        )
+                    else:
+                        err = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+                        status = "error"
+                        message = f"Pre-download failed: {err}"
+                        exit_code = 1
+        elif mode == "auto-apply":
+            if cfg.get("pre_snapshot", False):
+                snap_ok, snapshot_id, snap_msg = create_pre_snapshot(cfg, dry_run=dry_run)
+                if not snap_ok:
+                    entry = {
+                        "timestamp": timestamp,
+                        "mode": mode,
+                        "trigger": trigger,
+                        "status": "error",
+                        "pending_count": count,
+                        "guards": guards,
+                        "snapshot_id": None,
+                        "dry_run": dry_run,
+                        "duration_ms": int((time.monotonic() - started) * 1000),
+                        "message": f"Aborted auto-apply: {snap_msg}",
+                    }
+                    append_history(entry)
+                    st["pending_count"] = count
+                    st["last_run"] = entry
+                    st["updated_at"] = timestamp
+                    save_state(st)
+                    return 1, entry
+
+            apply_cmd = env_argv("OMARCHY_AUTO_UPDATE_APPLY_CMD")
+            if apply_cmd is None:
+                updater = shutil.which("omarchy-update")
+                if not updater:
+                    status = "error"
+                    message = "omarchy-update command not found in PATH"
+                    exit_code = 1
+                else:
+                    apply_cmd = [updater, "--noconfirm"]
+
+            if exit_code == 0 and apply_cmd is not None:
+                if dry_run:
+                    status = "applied"
+                    message = f"Dry run: would apply {count} update(s)"
+                else:
+                    try:
+                        proc = run_argv(apply_cmd, timeout=1800)
+                    except (OSError, subprocess.SubprocessError) as exc:
+                        status = "error"
+                        message = f"Auto-apply failed: {exc}"
+                        exit_code = 1
+                    else:
+                        if proc.returncode == 0:
+                            status = "applied"
+                            message = f"Applied {count} update(s)"
+                            count = 0
+                            send_notification(cfg, "Omarchy Updated", message)
+                        else:
+                            err = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+                            status = "error"
+                            message = f"Auto-apply failed: {err}"
+                            exit_code = 1
+                            send_notification(cfg, "Omarchy Auto Update Failed", message, urgency="critical")
+
+    entry = {
+        "timestamp": timestamp,
+        "mode": mode,
+        "trigger": trigger,
+        "status": status,
+        "pending_count": count,
+        "guards": guards,
+        "snapshot_id": snapshot_id,
+        "dry_run": dry_run,
+        "duration_ms": int((time.monotonic() - started) * 1000),
+        "message": message,
+    }
+    append_history(entry)
+    st["pending_count"] = count
+    st["last_packages"] = packages[:50]
+    st["last_run"] = entry
+    st["updated_at"] = timestamp
+    save_state(st)
+    return exit_code, entry
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    mode = args.mode or cfg["mode"]
+    if mode not in VALID_MODES:
+        print(f"Invalid mode: {mode}", file=sys.stderr)
+        return 2
+
+    trigger = "scheduled" if args.scheduled else "manual"
+    lp = lock_path()
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    with lp.open("w", encoding="utf-8") as lock_file:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            msg = "Another omarchy-auto-update run is already in progress"
+            if args.json:
+                print(json.dumps({"status": "busy", "message": msg}))
+            else:
+                print(msg, file=sys.stderr)
+            return 1
+
+        exit_code, entry = execute_run(
+            cfg=cfg,
+            mode=mode,
+            trigger=trigger,
+            force=args.force,
+            dry_run=args.dry_run,
+        )
+
+    if args.json:
+        print(json.dumps(entry, indent=2))
+    else:
+        print(f"[{entry['status']}] {entry['message']} (pending={entry['pending_count']}, mode={entry['mode']})")
+    return exit_code
+
+
+def _touch_state() -> None:
+    st = load_state()
+    st["updated_at"] = utc_now_iso()
+    save_state(st)
+
+
+def cmd_pause(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    cfg["enabled"] = False
+    save_config(cfg)
+    _touch_state()
+    if args.json:
+        print(json.dumps({"enabled": False}))
+    else:
+        print("Omarchy Auto Update paused.")
+    return 0
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    cfg["enabled"] = True
+    save_config(cfg)
+    _touch_state()
+    if args.json:
+        print(json.dumps({"enabled": True}))
+    else:
+        print("Omarchy Auto Update resumed.")
+    return 0
+
+
+def cmd_toggle(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    target = args.target
+    if target == "pause":
+        cfg["enabled"] = not cfg["enabled"]
+    elif target == "battery":
+        cfg["guard_battery"] = not cfg["guard_battery"]
+    elif target == "metered":
+        cfg["guard_metered"] = not cfg["guard_metered"]
+    elif target == "snapshot":
+        cfg["pre_snapshot"] = not cfg["pre_snapshot"]
+    elif target == "mode":
+        # Quick toggle cycles between safe modes notify-only <-> download-only
+        cfg["mode"] = "download-only" if cfg["mode"] == "notify-only" else "notify-only"
+    else:
+        print(f"Unknown toggle target: {target}", file=sys.stderr)
+        return 2
+
+    clean = save_config(cfg)
+    _touch_state()
+    if args.json:
+        print(json.dumps(clean, indent=2))
+    else:
+        print(f"Toggled {target}.")
+    return 0
+
+
+def cmd_config(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    if args.config_action == "show":
+        if args.json:
+            print(json.dumps(cfg, indent=2))
+        else:
+            for key in sorted(cfg):
+                print(f"{key}={cfg[key]}")
+        return 0
+
+    if args.config_action == "get":
+        if args.key not in cfg:
+            print(f"Unknown config key: {args.key}", file=sys.stderr)
+            return 2
+        print(cfg[args.key])
+        return 0
+
+    if args.config_action == "set":
+        key = args.key
+        value = args.value
+        if key not in DEFAULT_CONFIG:
+            print(f"Unknown config key: {key}", file=sys.stderr)
+            return 2
+        if key in {"enabled", "guard_battery", "guard_metered", "pre_snapshot", "notify"}:
+            try:
+                cfg[key] = parse_bool(value)
+            except ValueError as exc:
+                print(str(exc), file=sys.stderr)
+                return 2
+        elif key == "mode":
+            if value not in VALID_MODES:
+                print(f"Invalid mode {value!r}; expected one of {', '.join(VALID_MODES)}", file=sys.stderr)
+                return 2
+            cfg[key] = value
+        elif key == "snapshot_tool":
+            if value not in VALID_SNAPSHOT_TOOLS:
+                print(f"Invalid snapshot_tool {value!r}; expected one of {', '.join(VALID_SNAPSHOT_TOOLS)}", file=sys.stderr)
+                return 2
+            cfg[key] = value
+        elif key == "min_free_gb":
+            try:
+                num = float(value)
+                if num < 0 or num > 10000:
+                    raise ValueError("min_free_gb must be between 0 and 10000")
+                cfg[key] = round(num, 2)
+            except ValueError as exc:
+                print(str(exc), file=sys.stderr)
+                return 2
+        else:
+            if "\n" in value or "\r" in value or not value.strip():
+                print(f"Invalid value for {key}", file=sys.stderr)
+                return 2
+            cfg[key] = value.strip()
+
+        clean = save_config(cfg)
+        _touch_state()
+        if args.json:
+            print(json.dumps(clean, indent=2))
+        else:
+            print(f"Set {key}={clean[key]}")
+        return 0
+
+    return 2
+
+
+def cmd_history(args: argparse.Namespace) -> int:
+    entries = read_history(limit=args.limit)
+    if args.json:
+        print(json.dumps(entries, indent=2))
+        return 0
+    if not entries:
+        print("No runs recorded yet.")
+        return 0
+    for item in entries:
+        ts = item.get("timestamp", "?")
+        st = item.get("status", "?")
+        mode = item.get("mode", "?")
+        pending = item.get("pending_count", 0)
+        msg = item.get("message", "")
+        print(f"{ts}  [{st:<17}]  mode={mode:<13} pending={pending:<3}  {msg}")
+    return 0
+
+
+def _systemctl_user(*args: str) -> tuple[bool, str]:
+    systemctl = shutil.which("systemctl")
+    if not systemctl or os.environ.get("OMARCHY_AUTO_UPDATE_NO_SYSTEMCTL") == "1":
+        return (False, "systemctl --user unavailable")
+    try:
+        proc = run_argv([systemctl, "--user", *args], timeout=10)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return (False, str(exc))
+    if proc.returncode != 0:
+        return (False, proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}")
+    return (True, proc.stdout.strip())
+
+
+def cmd_timer(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    action = args.timer_action
+    unit_dir = systemd_user_dir()
+    service_file = unit_dir / SERVICE_NAME
+    timer_file = unit_dir / TIMER_NAME
+
+    if action == "status":
+        info = get_timer_status()
+        if args.json:
+            print(json.dumps(info, indent=2))
+        else:
+            print(f"Installed: {info['installed']}")
+            print(f"Enabled:   {info['enabled']}")
+            print(f"Active:    {info['active']}")
+            print(f"Next run:  {info['next_run'] or 'n/a'}")
+        return 0
+
+    if action == "install":
+        if args.on_calendar:
+            cfg["schedule"] = args.on_calendar.strip()
+            cfg = save_config(cfg)
+        executable = str(Path(os.path.realpath(__file__)))
+        service_content, timer_content = render_systemd_units(cfg, executable)
+        atomic_write_text(service_file, service_content)
+        atomic_write_text(timer_file, timer_content)
+        reloaded, reload_msg = _systemctl_user("daemon-reload")
+        enabled_ok = False
+        enable_msg = ""
+        if args.enable:
+            enabled_ok, enable_msg = _systemctl_user("enable", "--now", TIMER_NAME)
+        payload = {
+            "installed": True,
+            "service_path": str(service_file),
+            "timer_path": str(timer_file),
+            "schedule": cfg["schedule"],
+            "daemon_reloaded": reloaded,
+            "enabled": enabled_ok,
+            "note": enable_msg or reload_msg,
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(f"Wrote {service_file}")
+            print(f"Wrote {timer_file}")
+            if not reloaded:
+                print(f"Note: systemctl --user daemon-reload skipped ({reload_msg})")
+        return 0
+
+    if action == "enable":
+        if not service_file.is_file() or not timer_file.is_file():
+            executable = str(Path(os.path.realpath(__file__)))
+            service_content, timer_content = render_systemd_units(cfg, executable)
+            atomic_write_text(service_file, service_content)
+            atomic_write_text(timer_file, timer_content)
+        _systemctl_user("daemon-reload")
+        ok, msg = _systemctl_user("enable", "--now", TIMER_NAME)
+        cfg["enabled"] = True
+        save_config(cfg)
+        _touch_state()
+        if args.json:
+            print(json.dumps({"enabled": ok, "message": msg}))
+        else:
+            print("Enabled systemd user timer." if ok else f"Timer unit ready; systemctl note: {msg}")
+        return 0
+
+    if action == "disable":
+        ok, msg = _systemctl_user("disable", "--now", TIMER_NAME)
+        cfg["enabled"] = False
+        save_config(cfg)
+        _touch_state()
+        if args.json:
+            print(json.dumps({"disabled": ok, "message": msg}))
+        else:
+            print("Disabled systemd user timer." if ok else f"Schedule paused; systemctl note: {msg}")
+        return 0
+
+    if action == "uninstall":
+        _systemctl_user("disable", "--now", TIMER_NAME)
+        for path in (timer_file, service_file):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+        _systemctl_user("daemon-reload")
+        if args.json:
+            print(json.dumps({"uninstalled": True}))
+        else:
+            print("Removed systemd user timer and service units.")
+        return 0
+
+    return 2
+
+
+def cmd_print_sudoers(_args: argparse.Namespace) -> int:
+    user = os.environ.get("USER") or "YOUR_USER"
+    print(
+        "# Save as /etc/sudoers.d/omarchy-auto-update (chmod 0440, validate with visudo)\n"
+        f"{user} ALL=(root) NOPASSWD: /usr/bin/pacman -Syuw --noconfirm\n"
+        f"{user} ALL=(root) NOPASSWD: /usr/bin/snapper create --type pre --cleanup-algorithm number --print-number --description omarchy-auto-update\n"
+        f"# Optional: only if opting into unattended auto-apply mode:\n"
+        f"# {user} ALL=(root) NOPASSWD: /usr/local/bin/omarchy-update --noconfirm"
+    )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="omarchy-auto-update",
+        description="Opt-in scheduled and safe omarchy-update helper CLI.",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_status = sub.add_parser("status", help="Show current schedule, guards, pending count, and recent runs")
+    p_status.add_argument("--json", action="store_true", help="Output JSON")
+    p_status.add_argument("--history-limit", type=int, default=8, help="Recent history entries to include")
+    p_status.set_defaults(func=cmd_status)
+
+    p_check = sub.add_parser("check", help="Evaluate safety guards and check pending updates without applying")
+    p_check.add_argument("--json", action="store_true", help="Output JSON")
+    p_check.set_defaults(func=cmd_check)
+
+    p_run = sub.add_parser("run", help="Run a guarded update check/download/apply cycle")
+    p_run.add_argument("--mode", choices=VALID_MODES, help="Override configured mode for this run")
+    p_run.add_argument("--scheduled", action="store_true", help="Mark run as triggered by systemd timer")
+    p_run.add_argument("--force", action="store_true", help="Bypass pause state and safety guards")
+    p_run.add_argument("--dry-run", action="store_true", help="Simulate actions without modifying packages or snapshots")
+    p_run.add_argument("--json", action="store_true", help="Output JSON")
+    p_run.set_defaults(func=cmd_run)
+
+    p_pause = sub.add_parser("pause", help="Pause scheduled auto-update runs")
+    p_pause.add_argument("--json", action="store_true", help="Output JSON")
+    p_pause.set_defaults(func=cmd_pause)
+
+    p_resume = sub.add_parser("resume", help="Resume scheduled auto-update runs")
+    p_resume.add_argument("--json", action="store_true", help="Output JSON")
+    p_resume.set_defaults(func=cmd_resume)
+
+    p_toggle = sub.add_parser("toggle", help="Toggle a boolean setting or quick mode")
+    p_toggle.add_argument("target", choices=("pause", "battery", "metered", "snapshot", "mode"))
+    p_toggle.add_argument("--json", action="store_true", help="Output JSON")
+    p_toggle.set_defaults(func=cmd_toggle)
+
+    p_cfg = sub.add_parser("config", help="Read or update configuration")
+    cfg_sub = p_cfg.add_subparsers(dest="config_action", required=True)
+    p_cfg_show = cfg_sub.add_parser("show", help="Show all config values")
+    p_cfg_show.add_argument("--json", action="store_true")
+    p_cfg_get = cfg_sub.add_parser("get", help="Get a single config key")
+    p_cfg_get.add_argument("key")
+    p_cfg_set = cfg_sub.add_parser("set", help="Set a config key")
+    p_cfg_set.add_argument("key")
+    p_cfg_set.add_argument("value")
+    p_cfg_set.add_argument("--json", action="store_true")
+    p_cfg.set_defaults(func=cmd_config)
+
+    p_hist = sub.add_parser("history", help="Show recent run history from history.jsonl")
+    p_hist.add_argument("--limit", type=int, default=10, help="Maximum entries to show")
+    p_hist.add_argument("--json", action="store_true", help="Output JSON")
+    p_hist.set_defaults(func=cmd_history)
+
+    p_timer = sub.add_parser("timer", help="Generate and manage systemd user timer units")
+    p_timer.add_argument("timer_action", choices=("install", "enable", "disable", "status", "uninstall"))
+    p_timer.add_argument("--on-calendar", dest="on_calendar", help="systemd OnCalendar schedule expression")
+    p_timer.add_argument("--enable", action="store_true", help="Enable and start timer immediately after install")
+    p_timer.add_argument("--json", action="store_true", help="Output JSON")
+    p_timer.set_defaults(func=cmd_timer)
+
+    p_sudo = sub.add_parser("print-sudoers", help="Print least-privilege sudoers snippet for download/auto-apply")
+    p_sudo.set_defaults(func=cmd_print_sudoers)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

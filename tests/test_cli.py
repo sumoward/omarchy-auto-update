@@ -1,0 +1,252 @@
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CLI = str(REPO_ROOT / "omarchy-auto-update")
+
+
+class AutoUpdateCliTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.config_home = self.root / "config"
+        self.state_home = self.root / "state"
+        self.power_dir = self.root / "power_supply"
+        self.power_dir.mkdir(parents=True, exist_ok=True)
+        self.scripts_dir = self.root / "bin"
+        self.scripts_dir.mkdir(parents=True, exist_ok=True)
+
+        # Default fake AC online supply
+        ac = self.power_dir / "AC0"
+        ac.mkdir()
+        (ac / "type").write_text("Mains\n", encoding="utf-8")
+        (ac / "online").write_text("1\n", encoding="utf-8")
+
+        self.base_env = os.environ.copy()
+        self.base_env.update(
+            {
+                "XDG_CONFIG_HOME": str(self.config_home),
+                "XDG_STATE_HOME": str(self.state_home),
+                "OMARCHY_AUTO_UPDATE_POWER_SUPPLY_DIR": str(self.power_dir),
+                "OMARCHY_AUTO_UPDATE_FREE_GB": "42.5",
+                "OMARCHY_AUTO_UPDATE_NO_NOTIFY": "1",
+                "OMARCHY_AUTO_UPDATE_NO_SYSTEMCTL": "1",
+                "OMARCHY_AUTO_UPDATE_NMCLI_CMD": self._make_script("nmcli_unmetered.sh", "echo 'GENERAL.METERED:no'\n"),
+            }
+        )
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _make_script(self, name: str, body: str) -> str:
+        path = self.scripts_dir / name
+        path.write_text("#!/bin/sh\n" + body, encoding="utf-8")
+        path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        return str(path)
+
+    def _run_cli(self, *args: str, env_overrides: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        env = dict(self.base_env)
+        if env_overrides:
+            env.update(env_overrides)
+        return subprocess.run(
+            [sys.executable, CLI, *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_status_defaults_and_config_set(self) -> None:
+        res = self._run_cli("status", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        data = json.loads(res.stdout)
+        self.assertTrue(data["enabled"])
+        self.assertEqual(data["mode"], "notify-only")
+        self.assertTrue(data["guards"]["battery"])
+        self.assertTrue(data["guards"]["metered"])
+        self.assertEqual(data["guards"]["min_free_gb"], 5.0)
+
+        set_res = self._run_cli("config", "set", "min_free_gb", "12.5")
+        self.assertEqual(set_res.returncode, 0, set_res.stderr)
+        get_res = self._run_cli("config", "get", "min_free_gb")
+        self.assertEqual(get_res.stdout.strip(), "12.5")
+
+        bad_res = self._run_cli("config", "set", "mode", "invalid-mode")
+        self.assertEqual(bad_res.returncode, 2)
+
+    def test_toggles_and_pause_resume(self) -> None:
+        self.assertEqual(self._run_cli("pause").returncode, 0)
+        data = json.loads(self._run_cli("status", "--json").stdout)
+        self.assertFalse(data["enabled"])
+
+        self.assertEqual(self._run_cli("resume").returncode, 0)
+        data = json.loads(self._run_cli("status", "--json").stdout)
+        self.assertTrue(data["enabled"])
+
+        self.assertEqual(self._run_cli("toggle", "battery").returncode, 0)
+        self.assertEqual(self._run_cli("toggle", "metered").returncode, 0)
+        self.assertEqual(self._run_cli("toggle", "mode").returncode, 0)
+        data = json.loads(self._run_cli("status", "--json").stdout)
+        self.assertFalse(data["guards"]["battery"])
+        self.assertFalse(data["guards"]["metered"])
+        self.assertEqual(data["mode"], "download-only")
+
+    def test_battery_guard_skips_when_discharging(self) -> None:
+        (self.power_dir / "AC0" / "online").write_text("0\n", encoding="utf-8")
+        bat = self.power_dir / "BAT0"
+        bat.mkdir()
+        (bat / "type").write_text("Battery\n", encoding="utf-8")
+        (bat / "status").write_text("Discharging\n", encoding="utf-8")
+
+        check_cmd = self._make_script("check_2.sh", "printf 'pkg1 1->2\\npkg2 1->2\\n'\n")
+        res = self._run_cli("run", "--json", env_overrides={"OMARCHY_AUTO_UPDATE_CHECK_CMD": check_cmd})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        entry = json.loads(res.stdout)
+        self.assertEqual(entry["status"], "skipped")
+        self.assertIn("battery", entry["message"].lower())
+
+        # --force bypasses battery guard
+        forced = self._run_cli("run", "--force", "--json", env_overrides={"OMARCHY_AUTO_UPDATE_CHECK_CMD": check_cmd})
+        self.assertEqual(forced.returncode, 0, forced.stderr)
+        forced_entry = json.loads(forced.stdout)
+        self.assertEqual(forced_entry["status"], "updates_available")
+        self.assertEqual(forced_entry["pending_count"], 2)
+
+    def test_metered_guard_skips_on_metered_network(self) -> None:
+        nmcli_metered = self._make_script("nmcli_metered.sh", "echo 'GENERAL.METERED:yes (guessed)'\n")
+        check_cmd = self._make_script("check_1.sh", "printf 'linux 6.12->6.13\\n'\n")
+        res = self._run_cli(
+            "run",
+            "--json",
+            env_overrides={
+                "OMARCHY_AUTO_UPDATE_NMCLI_CMD": nmcli_metered,
+                "OMARCHY_AUTO_UPDATE_CHECK_CMD": check_cmd,
+            },
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        entry = json.loads(res.stdout)
+        self.assertEqual(entry["status"], "skipped")
+        self.assertIn("metered", entry["message"].lower())
+
+    def test_disk_guard_skips_when_low_space(self) -> None:
+        check_cmd = self._make_script("check_1.sh", "printf 'linux 6.12->6.13\\n'\n")
+        res = self._run_cli(
+            "run",
+            "--json",
+            env_overrides={
+                "OMARCHY_AUTO_UPDATE_FREE_GB": "2.1",
+                "OMARCHY_AUTO_UPDATE_CHECK_CMD": check_cmd,
+            },
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        entry = json.loads(res.stdout)
+        self.assertEqual(entry["status"], "skipped")
+        self.assertIn("disk space", entry["message"].lower())
+
+    def test_download_only_and_auto_apply_with_snapshot(self) -> None:
+        check_cmd = self._make_script("check_3.sh", "printf 'a 1->2\\nb 1->2\\nc 1->2\\n'\n")
+        dl_cmd = self._make_script("dl_ok.sh", "exit 0\n")
+        apply_cmd = self._make_script("apply_ok.sh", "exit 0\n")
+        snap_ok = self._make_script("snap_ok.sh", "echo 42\n")
+        snap_fail = self._make_script("snap_fail.sh", "echo 'permission denied' >&2; exit 1\n")
+
+        # download-only
+        res_dl = self._run_cli(
+            "run",
+            "--mode",
+            "download-only",
+            "--json",
+            env_overrides={
+                "OMARCHY_AUTO_UPDATE_CHECK_CMD": check_cmd,
+                "OMARCHY_AUTO_UPDATE_DOWNLOAD_CMD": dl_cmd,
+            },
+        )
+        self.assertEqual(res_dl.returncode, 0, res_dl.stderr)
+        self.assertEqual(json.loads(res_dl.stdout)["status"], "downloaded")
+
+        # Enable pre_snapshot and test snapshot failure aborts auto-apply
+        self.assertEqual(self._run_cli("config", "set", "pre_snapshot", "true").returncode, 0)
+        res_abort = self._run_cli(
+            "run",
+            "--mode",
+            "auto-apply",
+            "--json",
+            env_overrides={
+                "OMARCHY_AUTO_UPDATE_CHECK_CMD": check_cmd,
+                "OMARCHY_AUTO_UPDATE_SNAPSHOT_CMD": snap_fail,
+                "OMARCHY_AUTO_UPDATE_APPLY_CMD": apply_cmd,
+            },
+        )
+        self.assertEqual(res_abort.returncode, 1)
+        abort_entry = json.loads(res_abort.stdout)
+        self.assertEqual(abort_entry["status"], "error")
+        self.assertIn("Aborted auto-apply", abort_entry["message"])
+
+        # Snapshot succeeds -> auto-apply succeeds
+        res_apply = self._run_cli(
+            "run",
+            "--mode",
+            "auto-apply",
+            "--json",
+            env_overrides={
+                "OMARCHY_AUTO_UPDATE_CHECK_CMD": check_cmd,
+                "OMARCHY_AUTO_UPDATE_SNAPSHOT_CMD": snap_ok,
+                "OMARCHY_AUTO_UPDATE_APPLY_CMD": apply_cmd,
+            },
+        )
+        self.assertEqual(res_apply.returncode, 0, res_apply.stderr)
+        apply_entry = json.loads(res_apply.stdout)
+        self.assertEqual(apply_entry["status"], "applied")
+        self.assertEqual(apply_entry["snapshot_id"], "42")
+        self.assertEqual(apply_entry["pending_count"], 0)
+
+        # Verify history.jsonl has all 3 valid JSONL entries
+        hist_file = self.state_home / "omarchy-auto-update" / "history.jsonl"
+        self.assertTrue(hist_file.is_file())
+        lines = [json.loads(line) for line in hist_file.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(len(lines), 3)
+
+        hist_res = self._run_cli("history", "--json", "--limit", "5")
+        self.assertEqual(hist_res.returncode, 0)
+        hist_entries = json.loads(hist_res.stdout)
+        self.assertEqual(len(hist_entries), 3)
+        self.assertEqual(hist_entries[0]["status"], "applied")
+
+    def test_scheduled_run_skipped_when_paused(self) -> None:
+        self.assertEqual(self._run_cli("pause").returncode, 0)
+        res = self._run_cli("run", "--scheduled", "--json")
+        self.assertEqual(res.returncode, 0)
+        entry = json.loads(res.stdout)
+        self.assertEqual(entry["status"], "skipped")
+        self.assertEqual(entry["message"], "Schedule is paused")
+
+    def test_systemd_timer_generator(self) -> None:
+        res = self._run_cli("timer", "install", "--on-calendar", "Sun *-*-* 04:00:00", "--json")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        payload = json.loads(res.stdout)
+        service_path = Path(payload["service_path"])
+        timer_path = Path(payload["timer_path"])
+        self.assertTrue(service_path.is_file())
+        self.assertTrue(timer_path.is_file())
+        self.assertIn("run --scheduled", service_path.read_text(encoding="utf-8"))
+        self.assertIn("OnCalendar=Sun *-*-* 04:00:00", timer_path.read_text(encoding="utf-8"))
+
+        uninstall = self._run_cli("timer", "uninstall", "--json")
+        self.assertEqual(uninstall.returncode, 0)
+        self.assertFalse(service_path.exists())
+        self.assertFalse(timer_path.exists())
+
+    def test_print_sudoers(self) -> None:
+        res = self._run_cli("print-sudoers")
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("NOPASSWD: /usr/bin/pacman -Syuw --noconfirm", res.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
