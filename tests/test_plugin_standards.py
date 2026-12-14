@@ -35,7 +35,7 @@ class PluginStandardsTests(unittest.TestCase):
 
         self.assertIn("import qs.Commons as Commons", content)
         self.assertIn("Commons.Color.", content)
-        self.assertIn("Commons.Theme.", content)
+        self.assertIn("Commons.Style.", content)
 
         # Ensure zero unqualified Color., Theme., or Config. usages
         unqualified_color = re.findall(r"(?<![A-Za-z0-9_.])Color\.[A-Za-z_]", content)
