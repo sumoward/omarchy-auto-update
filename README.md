@@ -14,7 +14,7 @@ Running system updates unattended on a laptop or metered hotspot is risky, while
 
 - **Three explicit modes**:
   - `notify-only` *(default)* — checks for pending updates and sends a desktop notification; zero root privileges required.
-  - `download-only` — pre-downloads pending packages (`pacman -Syuw --noconfirm`) so your next manual `omarchy-update` is instant.
+  - `download-only` — pre-downloads pending packages (`checkupdates --download` from `pacman-contrib`, keeping the system pacman sync database untouched) so your next manual `omarchy-update` is instant.
   - `auto-apply` — opt-in unattended `omarchy-update` run with optional pre-update Snapper/Btrfs snapshot creation and a least-privilege [polkit/sudoers setup guide](docs/polkit-sudoers.md).
 - **Safety guards evaluated before every run**:
   - **Battery guard** — skips when discharging on battery power (checks `/sys/class/power_supply`).
@@ -126,7 +126,7 @@ omarchy-auto-update timer install --on-calendar "Sun *-*-* 04:00:00" --enable
 ## External Dependencies
 
 - **Required:** Python 3.10+ (standard library only), Omarchy Quattro (Quickshell / Qt 6.12+) for the bar widget.
-- **Update detection:** `checkupdates` (from `pacman-contrib`, recommended) or `pacman`.
+- **Update detection & pre-download:** `checkupdates` (from `pacman-contrib`, required for `download-only` and recommended for `notify-only`) or `pacman`.
 - **Scheduling:** `systemd` user session (`systemctl --user`).
 - **Optional guards & features:**
   - `nmcli` (NetworkManager) for metered connection detection.

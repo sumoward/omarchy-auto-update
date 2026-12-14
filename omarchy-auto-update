@@ -513,8 +513,32 @@ def get_timer_status() -> dict[str, Any]:
     return info
 
 
+SYSTEMD_UNIT_MARKER = "# Managed-By: sumoward.auto-update"
+
+
+def is_managed_systemd_unit(path: Path) -> bool:
+    """Return True only if path is a regular file carrying our ownership marker."""
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return False
+    lines = text.splitlines()
+    return bool(lines and lines[0].strip() == SYSTEMD_UNIT_MARKER)
+
+
+def _unmanaged_existing_units(*paths: Path) -> list[Path]:
+    unmanaged: list[Path] = []
+    for path in paths:
+        if (path.exists() or path.is_symlink()) and not is_managed_systemd_unit(path):
+            unmanaged.append(path)
+    return unmanaged
+
+
 def render_systemd_units(cfg: dict[str, Any], executable: str) -> tuple[str, str]:
     service_unit = (
+        f"{SYSTEMD_UNIT_MARKER}\n"
         "[Unit]\n"
         "Description=Omarchy Auto Update runner\n"
         "After=network-online.target\n"
@@ -527,6 +551,7 @@ def render_systemd_units(cfg: dict[str, Any], executable: str) -> tuple[str, str
         "IOSchedulingClass=idle\n"
     )
     timer_unit = (
+        f"{SYSTEMD_UNIT_MARKER}\n"
         "[Unit]\n"
         "Description=Schedule Omarchy Auto Update checks\n"
         "\n"
@@ -721,14 +746,24 @@ def execute_run(
                 send_notification(cfg, "Omarchy Updates Available", f"{count} package update(s) ready to install.")
         elif mode == "download-only":
             dl_cmd = env_argv("OMARCHY_AUTO_UPDATE_DOWNLOAD_CMD")
+            uses_checkupdates = False
             if dl_cmd is None:
-                pacman_bin = shutil.which("pacman") or "pacman"
-                dl_cmd = [pacman_bin, "-Syuw", "--noconfirm"]
-                if os.geteuid() != 0 and shutil.which("sudo"):
-                    dl_cmd = [shutil.which("sudo") or "sudo", "-n", *dl_cmd]
+                checkupdates_bin = shutil.which("checkupdates")
+                if checkupdates_bin:
+                    uses_checkupdates = True
+                    dl_cmd = [checkupdates_bin, "--download"]
+                    if os.geteuid() != 0 and shutil.which("sudo"):
+                        dl_cmd = [shutil.which("sudo") or "sudo", "-n", *dl_cmd]
             if dry_run:
                 status = "downloaded"
                 message = f"Dry run: would pre-download {count} update(s)"
+            elif dl_cmd is None:
+                status = "error"
+                message = (
+                    "Pre-download requires 'checkupdates' (pacman-contrib) so the "
+                    "system pacman sync database is never modified."
+                )
+                exit_code = 1
             else:
                 try:
                     proc = run_argv(dl_cmd, timeout=600)
@@ -745,6 +780,9 @@ def execute_run(
                             "Omarchy Updates Downloaded",
                             f"Pre-downloaded {count} update(s). Run omarchy-update when ready.",
                         )
+                    elif uses_checkupdates and proc.returncode == 2:
+                        status = "ok"
+                        message = "System is up to date"
                     else:
                         err = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
                         status = "error"
@@ -1004,9 +1042,15 @@ def cmd_history(args: argparse.Namespace) -> int:
     return 0
 
 
+def _systemctl_disabled() -> bool:
+    return os.environ.get("OMARCHY_AUTO_UPDATE_NO_SYSTEMCTL") == "1"
+
+
 def _systemctl_user(*args: str) -> tuple[bool, str]:
+    if _systemctl_disabled():
+        return (False, "systemctl --user skipped (OMARCHY_AUTO_UPDATE_NO_SYSTEMCTL=1)")
     systemctl = shutil.which("systemctl")
-    if not systemctl or os.environ.get("OMARCHY_AUTO_UPDATE_NO_SYSTEMCTL") == "1":
+    if not systemctl:
         return (False, "systemctl --user unavailable")
     try:
         proc = run_argv([systemctl, "--user", *args], timeout=10)
@@ -1017,12 +1061,26 @@ def _systemctl_user(*args: str) -> tuple[bool, str]:
     return (True, proc.stdout.strip())
 
 
+def _report_unmanaged_units(unmanaged: list[Path], as_json: bool) -> int:
+    joined = ", ".join(str(p) for p in unmanaged)
+    msg = (
+        f"Refusing to modify independently managed systemd unit(s): {joined}. "
+        f"Expected header '{SYSTEMD_UNIT_MARKER}'. Remove or manage them manually."
+    )
+    if as_json:
+        print(json.dumps({"error": msg, "unmanaged_units": [str(p) for p in unmanaged]}, indent=2))
+    else:
+        print(msg, file=sys.stderr)
+    return 1
+
+
 def cmd_timer(args: argparse.Namespace) -> int:
     cfg = load_config()
     action = args.timer_action
     unit_dir = systemd_user_dir()
     service_file = unit_dir / SERVICE_NAME
     timer_file = unit_dir / TIMER_NAME
+    systemctl_skipped = _systemctl_disabled()
 
     if action == "status":
         info = get_timer_status()
@@ -1036,6 +1094,9 @@ def cmd_timer(args: argparse.Namespace) -> int:
         return 0
 
     if action == "install":
+        unmanaged = _unmanaged_existing_units(service_file, timer_file)
+        if unmanaged:
+            return _report_unmanaged_units(unmanaged, args.json)
         if args.on_calendar:
             cfg["schedule"] = args.on_calendar.strip()
             cfg = save_config(cfg)
@@ -1048,6 +1109,11 @@ def cmd_timer(args: argparse.Namespace) -> int:
         enable_msg = ""
         if args.enable:
             enabled_ok, enable_msg = _systemctl_user("enable", "--now", TIMER_NAME)
+        errors: list[str] = []
+        if not reloaded and not systemctl_skipped:
+            errors.append(f"daemon-reload failed: {reload_msg}")
+        if args.enable and not enabled_ok and not systemctl_skipped:
+            errors.append(f"enable failed: {enable_msg}")
         payload = {
             "installed": True,
             "service_path": str(service_file),
@@ -1056,57 +1122,111 @@ def cmd_timer(args: argparse.Namespace) -> int:
             "daemon_reloaded": reloaded,
             "enabled": enabled_ok,
             "note": enable_msg or reload_msg,
+            "errors": errors,
         }
         if args.json:
             print(json.dumps(payload, indent=2))
         else:
             print(f"Wrote {service_file}")
             print(f"Wrote {timer_file}")
-            if not reloaded:
-                print(f"Note: systemctl --user daemon-reload skipped ({reload_msg})")
-        return 0
+            for err in errors:
+                print(f"Error: {err}", file=sys.stderr)
+        return 1 if errors else 0
 
     if action == "enable":
+        unmanaged = _unmanaged_existing_units(service_file, timer_file)
+        if unmanaged:
+            return _report_unmanaged_units(unmanaged, args.json)
         if not service_file.is_file() or not timer_file.is_file():
             executable = str(Path(os.path.realpath(__file__)))
             service_content, timer_content = render_systemd_units(cfg, executable)
             atomic_write_text(service_file, service_content)
             atomic_write_text(timer_file, timer_content)
-        _systemctl_user("daemon-reload")
+        reloaded, reload_msg = _systemctl_user("daemon-reload")
         ok, msg = _systemctl_user("enable", "--now", TIMER_NAME)
-        cfg["enabled"] = True
-        save_config(cfg)
-        _touch_state()
+        errors = []
+        if not reloaded and not systemctl_skipped:
+            errors.append(f"daemon-reload failed: {reload_msg}")
+        if not ok and not systemctl_skipped:
+            errors.append(f"enable failed: {msg}")
+        if not errors:
+            cfg["enabled"] = True
+            save_config(cfg)
+            _touch_state()
         if args.json:
-            print(json.dumps({"enabled": ok, "message": msg}))
+            print(json.dumps({"enabled": ok, "daemon_reloaded": reloaded, "message": msg, "errors": errors}))
         else:
-            print("Enabled systemd user timer." if ok else f"Timer unit ready; systemctl note: {msg}")
-        return 0
+            if errors:
+                for err in errors:
+                    print(f"Error: {err}", file=sys.stderr)
+            else:
+                print("Enabled systemd user timer." if ok else f"Timer unit ready; systemctl note: {msg}")
+        return 1 if errors else 0
 
     if action == "disable":
+        unmanaged = _unmanaged_existing_units(service_file, timer_file)
+        if unmanaged:
+            return _report_unmanaged_units(unmanaged, args.json)
         ok, msg = _systemctl_user("disable", "--now", TIMER_NAME)
-        cfg["enabled"] = False
-        save_config(cfg)
-        _touch_state()
+        errors = [] if (ok or systemctl_skipped) else [f"disable failed: {msg}"]
+        if not errors:
+            cfg["enabled"] = False
+            save_config(cfg)
+            _touch_state()
         if args.json:
-            print(json.dumps({"disabled": ok, "message": msg}))
+            print(json.dumps({"disabled": ok, "message": msg, "errors": errors}))
         else:
-            print("Disabled systemd user timer." if ok else f"Schedule paused; systemctl note: {msg}")
-        return 0
+            if errors:
+                for err in errors:
+                    print(f"Error: {err}", file=sys.stderr)
+            else:
+                print("Disabled systemd user timer." if ok else f"Schedule paused; systemctl note: {msg}")
+        return 1 if errors else 0
 
     if action == "uninstall":
-        _systemctl_user("disable", "--now", TIMER_NAME)
-        for path in (timer_file, service_file):
-            try:
-                path.unlink()
-            except FileNotFoundError:
-                pass
-        _systemctl_user("daemon-reload")
+        unmanaged = _unmanaged_existing_units(service_file, timer_file)
+        if unmanaged:
+            return _report_unmanaged_units(unmanaged, args.json)
+        had_units = service_file.exists() or timer_file.exists()
+        errors = []
+        disable_ok = True
+        disable_msg = ""
+        reload_ok = True
+        reload_msg = ""
+        if had_units:
+            disable_ok, disable_msg = _systemctl_user("disable", "--now", TIMER_NAME)
+            if not disable_ok and not systemctl_skipped:
+                errors.append(f"disable failed: {disable_msg}")
+        if not errors:
+            saved_units: list[tuple[Path, str]] = []
+            for path in (timer_file, service_file):
+                if path.exists():
+                    saved_units.append((path, path.read_text(encoding="utf-8")))
+            for path, _ in saved_units:
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    pass
+            reload_ok, reload_msg = _systemctl_user("daemon-reload")
+            if not reload_ok and not systemctl_skipped:
+                for path, content in saved_units:
+                    atomic_write_text(path, content)
+                errors.append(f"daemon-reload failed: {reload_msg}")
+        payload = {
+            "uninstalled": len(errors) == 0,
+            "disabled": disable_ok,
+            "daemon_reloaded": reload_ok,
+            "errors": errors,
+        }
         if args.json:
-            print(json.dumps({"uninstalled": True}))
+            print(json.dumps(payload, indent=2))
         else:
-            print("Removed systemd user timer and service units.")
-        return 0
+            if errors:
+                for err in errors:
+                    print(f"Error: {err}", file=sys.stderr)
+            else:
+                print("Removed systemd user timer and service units.")
+        return 1 if errors else 0
 
     return 2
 
@@ -1115,7 +1235,8 @@ def cmd_print_sudoers(_args: argparse.Namespace) -> int:
     user = os.environ.get("USER") or "YOUR_USER"
     print(
         "# Save as /etc/sudoers.d/omarchy-auto-update (chmod 0440, validate with visudo)\n"
-        f"{user} ALL=(root) NOPASSWD: /usr/bin/pacman -Syuw --noconfirm\n"
+        "# Uses checkupdates --download (pacman-contrib) so the system pacman sync DB is never modified.\n"
+        f"{user} ALL=(root) NOPASSWD: /usr/bin/checkupdates --download\n"
         f"{user} ALL=(root) NOPASSWD: /usr/bin/snapper create --type pre --cleanup-algorithm number --print-number --description omarchy-auto-update\n"
         f"# Optional: only if opting into unattended auto-apply mode:\n"
         f"# {user} ALL=(root) NOPASSWD: /usr/local/bin/omarchy-update --noconfirm"

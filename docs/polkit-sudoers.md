@@ -21,8 +21,9 @@ sudo visudo -f /etc/sudoers.d/omarchy-auto-update
 Example rule (replace `YOUR_USER`):
 
 ```sudoers
-# Pre-download packages without installing (download-only mode)
-YOUR_USER ALL=(root) NOPASSWD: /usr/bin/pacman -Syuw --noconfirm
+# Pre-download packages without touching the system pacman sync DB (download-only mode)
+# Requires pacman-contrib (`checkupdates --download`).
+YOUR_USER ALL=(root) NOPASSWD: /usr/bin/checkupdates --download
 
 # Optional: create pre-update Snapper snapshot before auto-apply
 YOUR_USER ALL=(root) NOPASSWD: /usr/bin/snapper create --type pre --cleanup-algorithm number --print-number --description omarchy-auto-update
