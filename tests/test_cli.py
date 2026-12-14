@@ -251,7 +251,65 @@ class AutoUpdateCliTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0)
         self.assertNotIn("NOPASSWD: /usr/bin/checkupdates", res.stdout)
         self.assertNotIn("pacman -Syuw", res.stdout)
+        self.assertIn("NOPASSWD: /usr/local/libexec/omarchy-auto-update-download", res.stdout)
         self.assertIn("NOPASSWD: /usr/bin/snapper create", res.stdout)
+
+    def test_download_only_uses_trusted_download_helper_via_sudo_n(self) -> None:
+        fake_bin = self.root / "helper-bin"
+        fake_bin.mkdir()
+        sudo_log = self.root / "helper_sudo.log"
+        check_log = self.root / "helper_check.log"
+
+        helper = self.root / "omarchy-auto-update-download"
+        helper.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        helper.chmod(0o755)
+
+        checkupdates = fake_bin / "checkupdates"
+        checkupdates.write_text(
+            f"#!/bin/sh\necho \"$*\" >> {check_log}\necho 'linux 6.12 -> 6.13'\nexit 0\n",
+            encoding="utf-8",
+        )
+        checkupdates.chmod(0o755)
+
+        fake_sudo = fake_bin / "sudo"
+        fake_sudo.write_text(
+            f"#!/bin/sh\necho \"$*\" >> {sudo_log}\nexit 0\n",
+            encoding="utf-8",
+        )
+        fake_sudo.chmod(0o755)
+
+        env = {
+            "PATH": str(fake_bin),
+            "OMARCHY_AUTO_UPDATE_CHECK_CMD": "",
+            "OMARCHY_AUTO_UPDATE_DOWNLOAD_CMD": "",
+            "OMARCHY_AUTO_UPDATE_DOWNLOAD_HELPER": str(helper),
+        }
+        res = self._run_cli("run", "--mode", "download-only", "--force", "--json", env_overrides=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        entry = json.loads(res.stdout)
+        self.assertEqual(entry["status"], "downloaded")
+        sudo_calls = sudo_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(sudo_calls, [f"-n {helper}"])
+        # checkupdates ran unprivileged for the check step only, never with --download
+        self.assertNotIn("--download", check_log.read_text(encoding="utf-8"))
+
+    def test_download_helper_script_rejects_args_and_non_root(self) -> None:
+        helper_script = REPO_ROOT / "scripts" / "omarchy-auto-update-download"
+        res_args = subprocess.run(
+            ["/bin/sh", str(helper_script), "--extra"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res_args.returncode, 2)
+        if os.geteuid() != 0:
+            res_nonroot = subprocess.run(
+                ["/bin/sh", str(helper_script)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(res_nonroot.returncode, 1)
 
     def test_download_only_uses_unprivileged_checkupdates_with_private_db(self) -> None:
         fake_bin = self.root / "fake-bin"

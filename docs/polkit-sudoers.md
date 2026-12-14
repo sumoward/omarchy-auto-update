@@ -21,9 +21,12 @@ sudo visudo -f /etc/sudoers.d/omarchy-auto-update
 Example rule (replace `YOUR_USER`):
 
 ```sudoers
-# Note: download-only runs `checkupdates --download` unprivileged using a private
-# 0700 CHECKUPDATES_DB under $XDG_STATE_HOME/omarchy-auto-update/checkupdates-db.
+# Update checks run unprivileged via checkupdates with a private 0700 CHECKUPDATES_DB.
 # Do NOT grant passwordless sudo to /usr/bin/checkupdates.
+#
+# For unattended download-only mode, install the root-owned helper first:
+#   sudo install -o root -g root -m 0755 scripts/omarchy-auto-update-download /usr/local/libexec/omarchy-auto-update-download
+YOUR_USER ALL=(root) NOPASSWD: /usr/local/libexec/omarchy-auto-update-download
 
 # Optional: create pre-update Snapper snapshot before auto-apply
 YOUR_USER ALL=(root) NOPASSWD: /usr/bin/snapper create --type pre --cleanup-algorithm number --print-number --description omarchy-auto-update
@@ -32,7 +35,7 @@ YOUR_USER ALL=(root) NOPASSWD: /usr/bin/snapper create --type pre --cleanup-algo
 # YOUR_USER ALL=(root) NOPASSWD: /usr/local/bin/omarchy-update --noconfirm
 ```
 
-For `download-only`, `omarchy-auto-update` always invokes `checkupdates --download` unprivileged so its scratch package database is synced without root privileges and kept out of shared `/tmp`. Never elevate the entire `checkupdates` helper via `sudoers`; if you configure a custom unattended download helper via `OMARCHY_AUTO_UPDATE_DOWNLOAD_CMD`, scope privilege strictly to the package download step using root-owned state.
+`omarchy-auto-update` always keeps `checkupdates` unprivileged with a private `0700` `CHECKUPDATES_DB` under `$XDG_STATE_HOME/omarchy-auto-update/checkupdates-db` (never under shared `/tmp`). For unattended `download-only`, the root-owned `/usr/local/libexec/omarchy-auto-update-download` helper accepts no arguments, creates an ephemeral root-owned `0700` scratch database under `/run`, and pre-downloads pending packages into `/var/cache/pacman/pkg` without touching `/var/lib/pacman/sync`.
 
 Always set `pre_snapshot=true` before enabling `auto-apply`:
 

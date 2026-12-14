@@ -13,7 +13,7 @@ check: lint test
 
 lint:
 	@if command -v shellcheck >/dev/null; then \
-		shellcheck install.sh uninstall.sh; \
+		shellcheck install.sh uninstall.sh scripts/omarchy-auto-update-download; \
 	else \
 		echo 'SKIP: shellcheck not found'; \
 	fi
