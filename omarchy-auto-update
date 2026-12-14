@@ -22,6 +22,7 @@ VALID_MODES = ("notify-only", "download-only", "auto-apply")
 VALID_SNAPSHOT_TOOLS = ("auto", "snapper", "btrfs")
 SERVICE_NAME = "omarchy-auto-update.service"
 TIMER_NAME = "omarchy-auto-update.timer"
+DEFAULT_DOWNLOAD_HELPER = "/usr/local/libexec/omarchy-auto-update-download"
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "enabled": True,
@@ -65,6 +66,52 @@ def history_path() -> Path:
 
 def lock_path() -> Path:
     return state_dir() / "run.lock"
+
+
+def checkupdates_db_path() -> Path:
+    return state_dir() / "checkupdates-db"
+
+
+def trusted_download_helper() -> str | None:
+    """Return path to the narrowly scoped download helper if present and trusted."""
+    override = os.environ.get("OMARCHY_AUTO_UPDATE_DOWNLOAD_HELPER", "").strip()
+    helper_path = Path(override) if override else Path(DEFAULT_DOWNLOAD_HELPER)
+    try:
+        st = helper_path.lstat()
+    except OSError:
+        return None
+    if helper_path.is_symlink() or not os.path.isfile(helper_path):
+        return None
+    # Require non-group/world-writable regular executable; enforce root ownership on system path.
+    if (st.st_mode & 0o022) != 0 or (st.st_mode & 0o111) == 0:
+        return None
+    if not override and st.st_uid != 0:
+        return None
+    return str(helper_path)
+
+
+def prepare_checkupdates_env() -> dict[str, str]:
+    """Return an environment with CHECKUPDATES_DB pointed at a private 0700 state dir."""
+    base = state_dir()
+    if base.is_symlink():
+        raise RuntimeError(f"Refusing symlinked state directory: {base}")
+    base.mkdir(parents=True, exist_ok=True)
+    os.chmod(base, 0o700)
+
+    db_dir = checkupdates_db_path()
+    if db_dir.is_symlink():
+        raise RuntimeError(f"Refusing symlinked checkupdates DB directory: {db_dir}")
+    db_dir.mkdir(mode=0o700, exist_ok=True)
+    st = db_dir.lstat()
+    if not os.path.isdir(db_dir) or db_dir.is_symlink():
+        raise RuntimeError(f"Invalid checkupdates DB path: {db_dir}")
+    if st.st_uid != os.geteuid():
+        raise RuntimeError(f"checkupdates DB directory not owned by current user: {db_dir}")
+    os.chmod(db_dir, 0o700)
+
+    env = dict(os.environ)
+    env["CHECKUPDATES_DB"] = str(db_dir)
+    return env
 
 
 def systemd_user_dir() -> Path:
@@ -223,12 +270,18 @@ def read_history(limit: int = 10) -> list[dict[str, Any]]:
     return entries
 
 
-def run_argv(argv: list[str], timeout: int = 120) -> subprocess.CompletedProcess[str]:
+def run_argv(
+    argv: list[str],
+    timeout: int = 120,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         argv,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=timeout,
+        env=env,
         check=False,
     )
 
@@ -389,8 +442,9 @@ def check_pending_updates() -> tuple[int, list[str], str, str | None]:
         return (0, [], "none", "Neither checkupdates nor pacman is installed")
 
     try:
-        proc = run_argv(cmd, timeout=60)
-    except (OSError, subprocess.SubprocessError) as exc:
+        cmd_env = prepare_checkupdates_env() if source == "checkupdates" else None
+        proc = run_argv(cmd, timeout=60, env=cmd_env)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         return (0, [], source, str(exc))
 
     # checkupdates returns 2 when no updates are available; pacman -Qu returns 1 when up to date.
@@ -748,12 +802,18 @@ def execute_run(
             dl_cmd = env_argv("OMARCHY_AUTO_UPDATE_DOWNLOAD_CMD")
             uses_checkupdates = False
             if dl_cmd is None:
-                checkupdates_bin = shutil.which("checkupdates")
-                if checkupdates_bin:
-                    uses_checkupdates = True
-                    dl_cmd = [checkupdates_bin, "--download"]
+                helper_bin = trusted_download_helper()
+                if helper_bin:
+                    dl_cmd = [helper_bin]
                     if os.geteuid() != 0 and shutil.which("sudo"):
                         dl_cmd = [shutil.which("sudo") or "sudo", "-n", *dl_cmd]
+                else:
+                    checkupdates_bin = shutil.which("checkupdates")
+                    if checkupdates_bin:
+                        uses_checkupdates = True
+                        # Keep checkupdates unprivileged; it syncs its isolated scratch DB
+                        # as the current user and handles download elevation itself.
+                        dl_cmd = [checkupdates_bin, "--download"]
             if dry_run:
                 status = "downloaded"
                 message = f"Dry run: would pre-download {count} update(s)"
@@ -766,8 +826,9 @@ def execute_run(
                 exit_code = 1
             else:
                 try:
-                    proc = run_argv(dl_cmd, timeout=600)
-                except (OSError, subprocess.SubprocessError) as exc:
+                    dl_env = prepare_checkupdates_env() if uses_checkupdates else None
+                    proc = run_argv(dl_cmd, timeout=600, env=dl_env)
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                     status = "error"
                     message = f"Pre-download failed: {exc}"
                     exit_code = 1
@@ -1235,8 +1296,11 @@ def cmd_print_sudoers(_args: argparse.Namespace) -> int:
     user = os.environ.get("USER") or "YOUR_USER"
     print(
         "# Save as /etc/sudoers.d/omarchy-auto-update (chmod 0440, validate with visudo)\n"
-        "# Uses checkupdates --download (pacman-contrib) so the system pacman sync DB is never modified.\n"
-        f"{user} ALL=(root) NOPASSWD: /usr/bin/checkupdates --download\n"
+        "# Update checks run unprivileged via checkupdates with a private 0700 CHECKUPDATES_DB.\n"
+        "# Do NOT grant passwordless sudo to /usr/bin/checkupdates.\n"
+        "# For unattended download-only, install the root-owned helper first:\n"
+        f"#   sudo install -o root -g root -m 0755 scripts/omarchy-auto-update-download {DEFAULT_DOWNLOAD_HELPER}\n"
+        f"{user} ALL=(root) NOPASSWD: {DEFAULT_DOWNLOAD_HELPER}\n"
         f"{user} ALL=(root) NOPASSWD: /usr/bin/snapper create --type pre --cleanup-algorithm number --print-number --description omarchy-auto-update\n"
         f"# Optional: only if opting into unattended auto-apply mode:\n"
         f"# {user} ALL=(root) NOPASSWD: /usr/local/bin/omarchy-update --noconfirm"

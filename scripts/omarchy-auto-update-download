@@ -1,0 +1,38 @@
+#!/bin/sh
+# Narrowly scoped root-owned package pre-download helper for omarchy-auto-update.
+# Install with: sudo install -o root -g root -m 0755 scripts/omarchy-auto-update-download /usr/local/libexec/omarchy-auto-update-download
+#
+# Refreshes an ephemeral root-owned scratch sync database under /run and
+# downloads pending packages into /var/cache/pacman/pkg without touching
+# /var/lib/pacman/sync.
+set -eu
+
+PATH="/usr/bin:/bin"
+export PATH
+umask 077
+
+if [ "$#" -ne 0 ]; then
+    echo "omarchy-auto-update-download: accepts no arguments" >&2
+    exit 2
+fi
+
+if [ "$(id -u)" -ne 0 ]; then
+    echo "omarchy-auto-update-download: must run as root" >&2
+    exit 1
+fi
+
+dbdir=$(mktemp -d /run/omarchy-auto-update-db.XXXXXX)
+cleanup() {
+    rm -rf "$dbdir"
+}
+trap cleanup EXIT INT TERM HUP
+
+chmod 0700 "$dbdir"
+ln -s /var/lib/pacman/local "$dbdir/local"
+if [ -d /var/lib/pacman/sync ]; then
+    cp -a /var/lib/pacman/sync "$dbdir/sync"
+else
+    mkdir -m 0700 "$dbdir/sync"
+fi
+
+/usr/bin/pacman -Syuw --noconfirm --dbpath "$dbdir" --logfile /dev/null
