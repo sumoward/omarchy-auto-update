@@ -46,10 +46,10 @@ BarWidget {
   }
 
   function statusColor(status) {
-    if (status === "error") return Commons.Color.error
+    if (status === "error") return Commons.Color.urgent
     if (status === "skipped") return Commons.Color.warning
     if (status === "updates_available" || status === "downloaded") return Commons.Color.accent
-    return Commons.Color.success
+    return Commons.Color.accent
   }
 
   function shortTimestamp(iso) {
@@ -148,10 +148,10 @@ BarWidget {
 
     Rectangle {
       anchors.fill: parent
-      radius: Commons.Theme.radius
-      color: Commons.Color.surface
+      radius: Commons.Style.cornerRadius
+      color: Commons.Color.popups.background
       border.width: 1
-      border.color: Commons.Color.border
+      border.color: Commons.Style.normalBorderColor
 
       ColumnLayout {
         id: panelContent
@@ -166,15 +166,15 @@ BarWidget {
           Text {
             text: "Omarchy Auto Update"
             color: Commons.Color.foreground
-            font.family: Commons.Theme.fontFamily
-            font.pixelSize: Commons.Theme.fontSize + 2
+            font.family: Commons.Style.fontFamily
+            font.pixelSize: Commons.Style.fontBaseSize + 2
             font.bold: true
             Layout.fillWidth: true
           }
 
           Rectangle {
             radius: 6
-            color: root.scheduleEnabled ? Commons.Color.success : Commons.Color.warning
+            color: root.scheduleEnabled ? Commons.Color.accent : Commons.Color.warning
             implicitWidth: statusBadgeText.implicitWidth + 14
             implicitHeight: statusBadgeText.implicitHeight + 6
 
@@ -182,18 +182,18 @@ BarWidget {
               id: statusBadgeText
               anchors.centerIn: parent
               text: root.scheduleEnabled ? "Enabled" : "Paused"
-              color: Commons.Color.surface
-              font.family: Commons.Theme.fontFamily
-              font.pixelSize: Commons.Theme.fontSize - 2
+              color: Commons.Color.popups.background
+              font.family: Commons.Style.fontFamily
+              font.pixelSize: Commons.Style.fontBaseSize - 2
               font.bold: true
             }
           }
 
           Rectangle {
             radius: 6
-            color: Commons.Color.surfaceVariant
+            color: Commons.Color.popups.background
             border.width: 1
-            border.color: Commons.Color.border
+            border.color: Commons.Style.normalBorderColor
             implicitWidth: modeBadgeText.implicitWidth + 14
             implicitHeight: modeBadgeText.implicitHeight + 6
 
@@ -202,8 +202,8 @@ BarWidget {
               anchors.centerIn: parent
               text: root.currentMode
               color: Commons.Color.accent
-              font.family: Commons.Theme.fontFamily
-              font.pixelSize: Commons.Theme.fontSize - 2
+              font.family: Commons.Style.fontFamily
+              font.pixelSize: Commons.Style.fontBaseSize - 2
               font.bold: true
             }
           }
@@ -212,8 +212,8 @@ BarWidget {
         Rectangle {
           Layout.fillWidth: true
           implicitHeight: summaryGrid.implicitHeight + 16
-          radius: Commons.Theme.radius - 2
-          color: Commons.Color.surfaceVariant
+          radius: Commons.Style.cornerRadius - 2
+          color: Commons.Color.popups.background
 
           GridLayout {
             id: summaryGrid
@@ -226,14 +226,14 @@ BarWidget {
             Text {
               text: "Pending Updates"
               color: Commons.Color.muted
-              font.family: Commons.Theme.fontFamily
-              font.pixelSize: Commons.Theme.fontSize - 1
+              font.family: Commons.Style.fontFamily
+              font.pixelSize: Commons.Style.fontBaseSize - 1
             }
             Text {
               text: root.pendingCount + " package(s)"
               color: root.pendingCount > 0 ? Commons.Color.accent : Commons.Color.foreground
-              font.family: Commons.Theme.fontFamily
-              font.pixelSize: Commons.Theme.fontSize - 1
+              font.family: Commons.Style.fontFamily
+              font.pixelSize: Commons.Style.fontBaseSize - 1
               font.bold: true
               horizontalAlignment: Text.AlignRight
               Layout.fillWidth: true
@@ -242,14 +242,14 @@ BarWidget {
             Text {
               text: "Last Run"
               color: Commons.Color.muted
-              font.family: Commons.Theme.fontFamily
-              font.pixelSize: Commons.Theme.fontSize - 1
+              font.family: Commons.Style.fontFamily
+              font.pixelSize: Commons.Style.fontBaseSize - 1
             }
             Text {
               text: root.lastRun ? (root.lastRun.status + " · " + root.shortTimestamp(root.lastRun.timestamp)) : "Never"
               color: root.lastRun ? root.statusColor(root.lastRun.status) : Commons.Color.muted
-              font.family: Commons.Theme.fontFamily
-              font.pixelSize: Commons.Theme.fontSize - 1
+              font.family: Commons.Style.fontFamily
+              font.pixelSize: Commons.Style.fontBaseSize - 1
               elide: Text.ElideRight
               horizontalAlignment: Text.AlignRight
               Layout.fillWidth: true
@@ -258,14 +258,14 @@ BarWidget {
             Text {
               text: "Next Scheduled"
               color: Commons.Color.muted
-              font.family: Commons.Theme.fontFamily
-              font.pixelSize: Commons.Theme.fontSize - 1
+              font.family: Commons.Style.fontFamily
+              font.pixelSize: Commons.Style.fontBaseSize - 1
             }
             Text {
               text: root.nextRunText
               color: Commons.Color.foreground
-              font.family: Commons.Theme.fontFamily
-              font.pixelSize: Commons.Theme.fontSize - 1
+              font.family: Commons.Style.fontFamily
+              font.pixelSize: Commons.Style.fontBaseSize - 1
               elide: Text.ElideRight
               horizontalAlignment: Text.AlignRight
               Layout.fillWidth: true
@@ -283,16 +283,16 @@ BarWidget {
             Layout.fillWidth: true
             implicitHeight: 32
             radius: 6
-            color: Commons.Color.surfaceVariant
+            color: Commons.Color.popups.background
             border.width: 1
-            border.color: root.scheduleEnabled ? Commons.Color.border : Commons.Color.warning
+            border.color: root.scheduleEnabled ? Commons.Style.normalBorderColor : Commons.Color.warning
 
             Text {
               anchors.centerIn: parent
               text: root.scheduleEnabled ? "Pause Schedule" : "Resume Schedule"
               color: Commons.Color.foreground
-              font.family: Commons.Theme.fontFamily
-              font.pixelSize: Commons.Theme.fontSize - 1
+              font.family: Commons.Style.fontFamily
+              font.pixelSize: Commons.Style.fontBaseSize - 1
             }
 
             MouseArea {
@@ -306,16 +306,16 @@ BarWidget {
             Layout.fillWidth: true
             implicitHeight: 32
             radius: 6
-            color: Commons.Color.surfaceVariant
+            color: Commons.Color.popups.background
             border.width: 1
-            border.color: Commons.Color.border
+            border.color: Commons.Style.normalBorderColor
 
             Text {
               anchors.centerIn: parent
               text: root.currentMode === "notify-only" ? "Mode: Notify-only" : (root.currentMode === "download-only" ? "Mode: Download-only" : "Mode: Auto-apply")
               color: Commons.Color.foreground
-              font.family: Commons.Theme.fontFamily
-              font.pixelSize: Commons.Theme.fontSize - 1
+              font.family: Commons.Style.fontFamily
+              font.pixelSize: Commons.Style.fontBaseSize - 1
             }
 
             MouseArea {
@@ -329,16 +329,16 @@ BarWidget {
             Layout.fillWidth: true
             implicitHeight: 32
             radius: 6
-            color: Commons.Color.surfaceVariant
+            color: Commons.Color.popups.background
             border.width: 1
-            border.color: root.batteryGuard ? Commons.Color.success : Commons.Color.border
+            border.color: root.batteryGuard ? Commons.Color.accent : Commons.Style.normalBorderColor
 
             Text {
               anchors.centerIn: parent
               text: "Battery Guard: " + (root.batteryGuard ? "On" : "Off")
               color: Commons.Color.foreground
-              font.family: Commons.Theme.fontFamily
-              font.pixelSize: Commons.Theme.fontSize - 1
+              font.family: Commons.Style.fontFamily
+              font.pixelSize: Commons.Style.fontBaseSize - 1
             }
 
             MouseArea {
@@ -352,16 +352,16 @@ BarWidget {
             Layout.fillWidth: true
             implicitHeight: 32
             radius: 6
-            color: Commons.Color.surfaceVariant
+            color: Commons.Color.popups.background
             border.width: 1
-            border.color: root.meteredGuard ? Commons.Color.success : Commons.Color.border
+            border.color: root.meteredGuard ? Commons.Color.accent : Commons.Style.normalBorderColor
 
             Text {
               anchors.centerIn: parent
               text: "Metered Guard: " + (root.meteredGuard ? "On" : "Off")
               color: Commons.Color.foreground
-              font.family: Commons.Theme.fontFamily
-              font.pixelSize: Commons.Theme.fontSize - 1
+              font.family: Commons.Style.fontFamily
+              font.pixelSize: Commons.Style.fontBaseSize - 1
             }
 
             MouseArea {
@@ -380,14 +380,14 @@ BarWidget {
             Layout.fillWidth: true
             implicitHeight: 34
             radius: 6
-            color: root.busy ? Commons.Color.surfaceVariant : Commons.Color.accent
+            color: root.busy ? Commons.Color.popups.background : Commons.Color.accent
 
             Text {
               anchors.centerIn: parent
               text: root.busy ? "Running..." : "Run Now"
-              color: root.busy ? Commons.Color.muted : Commons.Color.surface
-              font.family: Commons.Theme.fontFamily
-              font.pixelSize: Commons.Theme.fontSize
+              color: root.busy ? Commons.Color.muted : Commons.Color.popups.background
+              font.family: Commons.Style.fontFamily
+              font.pixelSize: Commons.Style.fontBaseSize
               font.bold: true
             }
 
@@ -403,16 +403,16 @@ BarWidget {
             implicitWidth: 86
             implicitHeight: 34
             radius: 6
-            color: Commons.Color.surfaceVariant
+            color: Commons.Color.popups.background
             border.width: 1
-            border.color: Commons.Color.border
+            border.color: Commons.Style.normalBorderColor
 
             Text {
               anchors.centerIn: parent
               text: "Close"
               color: Commons.Color.foreground
-              font.family: Commons.Theme.fontFamily
-              font.pixelSize: Commons.Theme.fontSize - 1
+              font.family: Commons.Style.fontFamily
+              font.pixelSize: Commons.Style.fontBaseSize - 1
             }
 
             MouseArea {
@@ -426,8 +426,8 @@ BarWidget {
         Text {
           text: "Recent Runs"
           color: Commons.Color.muted
-          font.family: Commons.Theme.fontFamily
-          font.pixelSize: Commons.Theme.fontSize - 1
+          font.family: Commons.Style.fontFamily
+          font.pixelSize: Commons.Style.fontBaseSize - 1
           font.bold: true
           Layout.topMargin: 2
         }
@@ -435,8 +435,8 @@ BarWidget {
         Rectangle {
           Layout.fillWidth: true
           implicitHeight: Math.max(54, Math.min(180, historyColumn.implicitHeight + 12))
-          radius: Commons.Theme.radius - 2
-          color: Commons.Color.surfaceVariant
+          radius: Commons.Style.cornerRadius - 2
+          color: Commons.Color.popups.background
           clip: true
 
           ColumnLayout {
@@ -451,8 +451,8 @@ BarWidget {
               visible: root.historyList.length === 0
               text: "No runs recorded yet."
               color: Commons.Color.muted
-              font.family: Commons.Theme.fontFamily
-              font.pixelSize: Commons.Theme.fontSize - 2
+              font.family: Commons.Style.fontFamily
+              font.pixelSize: Commons.Style.fontBaseSize - 2
             }
 
             Repeater {
@@ -473,15 +473,15 @@ BarWidget {
                 Text {
                   text: root.shortTimestamp(modelData.timestamp)
                   color: Commons.Color.muted
-                  font.family: Commons.Theme.fontFamily
-                  font.pixelSize: Commons.Theme.fontSize - 2
+                  font.family: Commons.Style.fontFamily
+                  font.pixelSize: Commons.Style.fontBaseSize - 2
                 }
 
                 Text {
                   text: modelData.message || modelData.status
                   color: Commons.Color.foreground
-                  font.family: Commons.Theme.fontFamily
-                  font.pixelSize: Commons.Theme.fontSize - 2
+                  font.family: Commons.Style.fontFamily
+                  font.pixelSize: Commons.Style.fontBaseSize - 2
                   elide: Text.ElideRight
                   Layout.fillWidth: true
                 }
