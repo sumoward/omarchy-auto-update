@@ -245,7 +245,10 @@ class AutoUpdateCliTests(unittest.TestCase):
     def test_print_sudoers(self) -> None:
         res = self._run_cli("print-sudoers")
         self.assertEqual(res.returncode, 0)
-        self.assertIn("NOPASSWD: /usr/bin/checkupdates -d", res.stdout)
+        self.assertIn(
+            "NOPASSWD: /usr/bin/env CHECKUPDATES_DB=/run/omarchy-auto-update-checkup-db /usr/bin/checkupdates -d",
+            res.stdout,
+        )
         self.assertNotIn("pacman -Syuw", res.stdout)
 
     def test_download_only_uses_checkupdates_and_never_pacman_syuw(self) -> None:
@@ -313,6 +316,71 @@ class AutoUpdateCliTests(unittest.TestCase):
         self.assertFalse(payload["uninstalled"])
         self.assertTrue(any("disable failed" in e for e in payload["errors"]))
         self.assertTrue(any("daemon-reload failed" in e for e in payload["errors"]))
+
+    def test_legacy_v1_timer_without_unit_line_is_recognized_for_upgrade_and_uninstall(self) -> None:
+        unit_dir = self.config_home / "systemd" / "user"
+        unit_dir.mkdir(parents=True, exist_ok=True)
+        service_path = unit_dir / "omarchy-auto-update.service"
+        timer_path = unit_dir / "omarchy-auto-update.timer"
+        # Untouched v1.0.0 generated units (no marker comment and no explicit Unit= in timer)
+        service_path.write_text(
+            "[Unit]\n"
+            "Description=Omarchy Auto Update runner\n"
+            "After=network-online.target\n"
+            "Wants=network-online.target\n\n"
+            "[Service]\n"
+            "Type=oneshot\n"
+            "ExecStart=/usr/local/bin/omarchy-auto-update run --scheduled\n"
+            "Nice=10\n"
+            "IOSchedulingClass=idle\n",
+            encoding="utf-8",
+        )
+        timer_path.write_text(
+            "[Unit]\n"
+            "Description=Schedule Omarchy Auto Update checks\n\n"
+            "[Timer]\n"
+            "OnCalendar=Sun *-*-* 04:00:00\n"
+            "RandomizedDelaySec=15m\n"
+            "Persistent=true\n\n"
+            "[Install]\n"
+            "WantedBy=timers.target\n",
+            encoding="utf-8",
+        )
+
+        # Upgrade install succeeds and adds the ownership marker
+        reinstall = self._run_cli("timer", "install", "--json")
+        self.assertEqual(reinstall.returncode, 0, reinstall.stderr)
+        self.assertIn("# Managed by omarchy-auto-update", timer_path.read_text(encoding="utf-8"))
+
+        # Uninstall succeeds cleanly
+        uninstall = self._run_cli("timer", "uninstall", "--json")
+        self.assertEqual(uninstall.returncode, 0, uninstall.stderr)
+        self.assertFalse(service_path.exists())
+        self.assertFalse(timer_path.exists())
+
+    def test_download_only_errors_without_checkupdates_even_when_pacman_qu_returns_zero(self) -> None:
+        fake_bin = self.root / "no-checkupdates-bin"
+        fake_bin.mkdir()
+        fake_pacman = fake_bin / "pacman"
+        # Simulate pacman -Qu returning 1 (no updates in stale local sync DB)
+        fake_pacman.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        fake_pacman.chmod(0o755)
+
+        res = self._run_cli(
+            "run",
+            "--mode",
+            "download-only",
+            "--json",
+            env_overrides={
+                "PATH": str(fake_bin),
+                "OMARCHY_AUTO_UPDATE_CHECK_CMD": "",
+                "OMARCHY_AUTO_UPDATE_DOWNLOAD_CMD": "",
+            },
+        )
+        self.assertEqual(res.returncode, 1)
+        entry = json.loads(res.stdout)
+        self.assertEqual(entry["status"], "error")
+        self.assertIn("checkupdates", entry["message"])
 
 
 if __name__ == "__main__":

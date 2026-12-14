@@ -537,7 +537,9 @@ def is_managed_systemd_unit(path: Path) -> bool:
     if path.name == TIMER_NAME:
         return (
             "Description=Schedule Omarchy Auto Update checks" in lines
-            and f"Unit={SERVICE_NAME}" in lines
+            and "Persistent=true" in lines
+            and any(line.startswith("OnCalendar=") for line in lines)
+            and any(line.startswith("RandomizedDelaySec=") for line in lines)
             and "WantedBy=timers.target" in lines
         )
     return False
@@ -728,6 +730,49 @@ def execute_run(
         save_state(st)
         return 0, entry
 
+    dl_cmd: list[str] | None = None
+    uses_checkupdates = False
+    if mode == "download-only" and not dry_run:
+        dl_cmd = env_argv("OMARCHY_AUTO_UPDATE_DOWNLOAD_CMD")
+        if dl_cmd is None:
+            checkupdates_bin = shutil.which("checkupdates")
+            if checkupdates_bin:
+                uses_checkupdates = True
+                if os.geteuid() != 0 and shutil.which("sudo"):
+                    sudo_bin = shutil.which("sudo") or "/usr/bin/sudo"
+                    env_bin = shutil.which("env") or "/usr/bin/env"
+                    dl_cmd = [
+                        sudo_bin,
+                        "-n",
+                        env_bin,
+                        "CHECKUPDATES_DB=/run/omarchy-auto-update-checkup-db",
+                        checkupdates_bin,
+                        "-d",
+                    ]
+                else:
+                    dl_cmd = [checkupdates_bin, "-d"]
+        if dl_cmd is None:
+            entry = {
+                "timestamp": timestamp,
+                "mode": mode,
+                "trigger": trigger,
+                "status": "error",
+                "pending_count": int(st.get("pending_count", 0)),
+                "guards": guards,
+                "snapshot_id": None,
+                "dry_run": dry_run,
+                "duration_ms": int((time.monotonic() - started) * 1000),
+                "message": (
+                    "Pre-download requires 'checkupdates' (pacman-contrib) so the "
+                    "system pacman sync database is never modified."
+                ),
+            }
+            append_history(entry)
+            st["last_run"] = entry
+            st["updated_at"] = timestamp
+            save_state(st)
+            return 1, entry
+
     count, packages, source, check_err = check_pending_updates()
     if check_err is not None:
         entry = {
@@ -760,15 +805,6 @@ def execute_run(
             if not dry_run:
                 send_notification(cfg, "Omarchy Updates Available", f"{count} package update(s) ready to install.")
         elif mode == "download-only":
-            dl_cmd = env_argv("OMARCHY_AUTO_UPDATE_DOWNLOAD_CMD")
-            uses_checkupdates = False
-            if dl_cmd is None:
-                checkupdates_bin = shutil.which("checkupdates")
-                if checkupdates_bin:
-                    uses_checkupdates = True
-                    dl_cmd = [checkupdates_bin, "-d"]
-                    if os.geteuid() != 0 and shutil.which("sudo"):
-                        dl_cmd = [shutil.which("sudo") or "sudo", "-n", *dl_cmd]
             if dry_run:
                 status = "downloaded"
                 message = f"Dry run: would pre-download {count} update(s)"
@@ -1241,8 +1277,9 @@ def cmd_print_sudoers(_args: argparse.Namespace) -> int:
     user = os.environ.get("USER") or "YOUR_USER"
     print(
         "# Save as /etc/sudoers.d/omarchy-auto-update (chmod 0440, validate with visudo)\n"
-        "# Uses checkupdates -d (pacman-contrib) so the system pacman sync DB is never modified.\n"
-        f"{user} ALL=(root) NOPASSWD: /usr/bin/checkupdates -d\n"
+        "# Uses checkupdates -d (pacman-contrib) with a root-owned CHECKUPDATES_DB under /run\n"
+        "# so the system pacman sync DB is never modified and /tmp is never trusted.\n"
+        f"{user} ALL=(root) NOPASSWD: /usr/bin/env CHECKUPDATES_DB=/run/omarchy-auto-update-checkup-db /usr/bin/checkupdates -d\n"
         f"{user} ALL=(root) NOPASSWD: /usr/bin/snapper create --type pre --cleanup-algorithm number --print-number --description omarchy-auto-update\n"
         f"# Optional: only if opting into unattended auto-apply mode:\n"
         f"# {user} ALL=(root) NOPASSWD: /usr/local/bin/omarchy-update --noconfirm"

@@ -22,8 +22,8 @@ Example rule (replace `YOUR_USER`):
 
 ```sudoers
 # Pre-download packages without touching the system pacman sync DB (download-only mode)
-# Requires pacman-contrib (`checkupdates -d`).
-YOUR_USER ALL=(root) NOPASSWD: /usr/bin/checkupdates -d
+# Requires pacman-contrib (`checkupdates -d`); uses a root-owned DB path under /run instead of /tmp.
+YOUR_USER ALL=(root) NOPASSWD: /usr/bin/env CHECKUPDATES_DB=/run/omarchy-auto-update-checkup-db /usr/bin/checkupdates -d
 
 # Optional: create pre-update Snapper snapshot before auto-apply
 YOUR_USER ALL=(root) NOPASSWD: /usr/bin/snapper create --type pre --cleanup-algorithm number --print-number --description omarchy-auto-update
