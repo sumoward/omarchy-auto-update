@@ -21,9 +21,9 @@ sudo visudo -f /etc/sudoers.d/omarchy-auto-update
 Example rule (replace `YOUR_USER`):
 
 ```sudoers
-# Pre-download packages without touching the system pacman sync DB (download-only mode)
-# Requires pacman-contrib (`checkupdates --download`).
-YOUR_USER ALL=(root) NOPASSWD: /usr/bin/checkupdates --download
+# Note: download-only runs `checkupdates --download` unprivileged using a private
+# 0700 CHECKUPDATES_DB under $XDG_STATE_HOME/omarchy-auto-update/checkupdates-db.
+# Do NOT grant passwordless sudo to /usr/bin/checkupdates.
 
 # Optional: create pre-update Snapper snapshot before auto-apply
 YOUR_USER ALL=(root) NOPASSWD: /usr/bin/snapper create --type pre --cleanup-algorithm number --print-number --description omarchy-auto-update
@@ -31,6 +31,8 @@ YOUR_USER ALL=(root) NOPASSWD: /usr/bin/snapper create --type pre --cleanup-algo
 # Optional: only if opting into unattended auto-apply mode
 # YOUR_USER ALL=(root) NOPASSWD: /usr/local/bin/omarchy-update --noconfirm
 ```
+
+For `download-only`, `omarchy-auto-update` always invokes `checkupdates --download` unprivileged so its scratch package database is synced without root privileges and kept out of shared `/tmp`. Never elevate the entire `checkupdates` helper via `sudoers`; if you configure a custom unattended download helper via `OMARCHY_AUTO_UPDATE_DOWNLOAD_CMD`, scope privilege strictly to the package download step using root-owned state.
 
 Always set `pre_snapshot=true` before enabling `auto-apply`:
 

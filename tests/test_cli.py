@@ -249,21 +249,31 @@ class AutoUpdateCliTests(unittest.TestCase):
     def test_print_sudoers(self) -> None:
         res = self._run_cli("print-sudoers")
         self.assertEqual(res.returncode, 0)
-        self.assertIn("NOPASSWD: /usr/bin/checkupdates --download", res.stdout)
+        self.assertNotIn("NOPASSWD: /usr/bin/checkupdates", res.stdout)
         self.assertNotIn("pacman -Syuw", res.stdout)
+        self.assertIn("NOPASSWD: /usr/bin/snapper create", res.stdout)
 
-    def test_download_only_uses_checkupdates_and_never_pacman_syuw(self) -> None:
+    def test_download_only_uses_unprivileged_checkupdates_with_private_db(self) -> None:
         fake_bin = self.root / "fake-bin"
         fake_bin.mkdir()
         dl_log = self.root / "dl.log"
+        db_log = self.root / "db.log"
+        sudo_log = self.root / "sudo.log"
         pacman_log = self.root / "pacman.log"
 
         checkupdates = fake_bin / "checkupdates"
         checkupdates.write_text(
-            f"#!/bin/sh\necho \"$*\" >> {dl_log}\necho 'linux 6.12 -> 6.13'\nexit 0\n",
+            f"#!/bin/sh\necho \"$*\" >> {dl_log}\necho \"$CHECKUPDATES_DB\" >> {db_log}\necho 'linux 6.12 -> 6.13'\nexit 0\n",
             encoding="utf-8",
         )
         checkupdates.chmod(0o755)
+
+        fake_sudo = fake_bin / "sudo"
+        fake_sudo.write_text(
+            f"#!/bin/sh\necho \"$*\" >> {sudo_log}\nexit 99\n",
+            encoding="utf-8",
+        )
+        fake_sudo.chmod(0o755)
 
         pacman = fake_bin / "pacman"
         pacman.write_text(
@@ -283,7 +293,38 @@ class AutoUpdateCliTests(unittest.TestCase):
         self.assertEqual(entry["status"], "downloaded")
         log_lines = dl_log.read_text(encoding="utf-8").splitlines()
         self.assertIn("--download", log_lines)
+        self.assertFalse(sudo_log.exists(), "checkupdates must never be elevated via sudo")
         self.assertFalse(pacman_log.exists(), "pacman must never be invoked by download-only")
+
+        expected_db = self.state_home / "omarchy-auto-update" / "checkupdates-db"
+        db_lines = db_log.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(db_lines)
+        self.assertTrue(all(line == str(expected_db) for line in db_lines))
+        self.assertEqual(stat.S_IMODE(expected_db.stat().st_mode), 0o700)
+
+    def test_checkupdates_refuses_symlinked_db_dir(self) -> None:
+        fake_bin = self.root / "symlink-bin"
+        fake_bin.mkdir()
+        checkupdates = fake_bin / "checkupdates"
+        checkupdates.write_text("#!/bin/sh\necho 'linux 6.12 -> 6.13'\nexit 0\n", encoding="utf-8")
+        checkupdates.chmod(0o755)
+
+        state_dir = self.state_home / "omarchy-auto-update"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        outside = self.root / "outside"
+        outside.mkdir()
+        (state_dir / "checkupdates-db").symlink_to(outside)
+
+        env = {
+            "PATH": str(fake_bin),
+            "OMARCHY_AUTO_UPDATE_CHECK_CMD": "",
+            "OMARCHY_AUTO_UPDATE_DOWNLOAD_CMD": "",
+        }
+        res = self._run_cli("run", "--mode", "download-only", "--force", "--json", env_overrides=env)
+        self.assertEqual(res.returncode, 1)
+        entry = json.loads(res.stdout)
+        self.assertEqual(entry["status"], "error")
+        self.assertIn("symlink", entry["message"].lower())
 
     def test_download_only_errors_without_checkupdates_never_falls_back_to_pacman(self) -> None:
         fake_bin = self.root / "pacman-only-bin"

@@ -67,6 +67,34 @@ def lock_path() -> Path:
     return state_dir() / "run.lock"
 
 
+def checkupdates_db_path() -> Path:
+    return state_dir() / "checkupdates-db"
+
+
+def prepare_checkupdates_env() -> dict[str, str]:
+    """Return an environment with CHECKUPDATES_DB pointed at a private 0700 state dir."""
+    base = state_dir()
+    if base.is_symlink():
+        raise RuntimeError(f"Refusing symlinked state directory: {base}")
+    base.mkdir(parents=True, exist_ok=True)
+    os.chmod(base, 0o700)
+
+    db_dir = checkupdates_db_path()
+    if db_dir.is_symlink():
+        raise RuntimeError(f"Refusing symlinked checkupdates DB directory: {db_dir}")
+    db_dir.mkdir(mode=0o700, exist_ok=True)
+    st = db_dir.lstat()
+    if not os.path.isdir(db_dir) or db_dir.is_symlink():
+        raise RuntimeError(f"Invalid checkupdates DB path: {db_dir}")
+    if st.st_uid != os.geteuid():
+        raise RuntimeError(f"checkupdates DB directory not owned by current user: {db_dir}")
+    os.chmod(db_dir, 0o700)
+
+    env = dict(os.environ)
+    env["CHECKUPDATES_DB"] = str(db_dir)
+    return env
+
+
 def systemd_user_dir() -> Path:
     return xdg_config_home() / "systemd" / "user"
 
@@ -223,12 +251,18 @@ def read_history(limit: int = 10) -> list[dict[str, Any]]:
     return entries
 
 
-def run_argv(argv: list[str], timeout: int = 120) -> subprocess.CompletedProcess[str]:
+def run_argv(
+    argv: list[str],
+    timeout: int = 120,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         argv,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         timeout=timeout,
+        env=env,
         check=False,
     )
 
@@ -389,8 +423,9 @@ def check_pending_updates() -> tuple[int, list[str], str, str | None]:
         return (0, [], "none", "Neither checkupdates nor pacman is installed")
 
     try:
-        proc = run_argv(cmd, timeout=60)
-    except (OSError, subprocess.SubprocessError) as exc:
+        cmd_env = prepare_checkupdates_env() if source == "checkupdates" else None
+        proc = run_argv(cmd, timeout=60, env=cmd_env)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
         return (0, [], source, str(exc))
 
     # checkupdates returns 2 when no updates are available; pacman -Qu returns 1 when up to date.
@@ -751,9 +786,9 @@ def execute_run(
                 checkupdates_bin = shutil.which("checkupdates")
                 if checkupdates_bin:
                     uses_checkupdates = True
+                    # Keep checkupdates unprivileged; it syncs its isolated scratch DB
+                    # as the current user and handles download elevation itself.
                     dl_cmd = [checkupdates_bin, "--download"]
-                    if os.geteuid() != 0 and shutil.which("sudo"):
-                        dl_cmd = [shutil.which("sudo") or "sudo", "-n", *dl_cmd]
             if dry_run:
                 status = "downloaded"
                 message = f"Dry run: would pre-download {count} update(s)"
@@ -766,8 +801,9 @@ def execute_run(
                 exit_code = 1
             else:
                 try:
-                    proc = run_argv(dl_cmd, timeout=600)
-                except (OSError, subprocess.SubprocessError) as exc:
+                    dl_env = prepare_checkupdates_env() if uses_checkupdates else None
+                    proc = run_argv(dl_cmd, timeout=600, env=dl_env)
+                except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                     status = "error"
                     message = f"Pre-download failed: {exc}"
                     exit_code = 1
@@ -1235,8 +1271,9 @@ def cmd_print_sudoers(_args: argparse.Namespace) -> int:
     user = os.environ.get("USER") or "YOUR_USER"
     print(
         "# Save as /etc/sudoers.d/omarchy-auto-update (chmod 0440, validate with visudo)\n"
-        "# Uses checkupdates --download (pacman-contrib) so the system pacman sync DB is never modified.\n"
-        f"{user} ALL=(root) NOPASSWD: /usr/bin/checkupdates --download\n"
+        "# Note: download-only runs checkupdates --download unprivileged with a private 0700\n"
+        "# CHECKUPDATES_DB under $XDG_STATE_HOME/omarchy-auto-update/checkupdates-db.\n"
+        "# Do NOT add a NOPASSWD rule for /usr/bin/checkupdates.\n"
         f"{user} ALL=(root) NOPASSWD: /usr/bin/snapper create --type pre --cleanup-algorithm number --print-number --description omarchy-auto-update\n"
         f"# Optional: only if opting into unattended auto-apply mode:\n"
         f"# {user} ALL=(root) NOPASSWD: /usr/local/bin/omarchy-update --noconfirm"
