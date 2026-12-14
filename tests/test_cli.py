@@ -251,8 +251,12 @@ class AutoUpdateCliTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0)
         self.assertNotIn("NOPASSWD: /usr/bin/checkupdates", res.stdout)
         self.assertNotIn("pacman -Syuw", res.stdout)
+        self.assertIn("visudo -f /etc/sudoers.d/omarchy-auto-update", res.stdout)
         self.assertIn("NOPASSWD: /usr/local/libexec/omarchy-auto-update-download", res.stdout)
         self.assertIn("NOPASSWD: /usr/bin/snapper create", res.stdout)
+        guide = (REPO_ROOT / "docs" / "polkit-sudoers.md").read_text(encoding="utf-8")
+        self.assertIn("sudo visudo -f /etc/sudoers.d/omarchy-auto-update", guide)
+        self.assertIn("sudo -l", guide)
 
     def test_download_only_uses_trusted_download_helper_via_sudo_n(self) -> None:
         fake_bin = self.root / "helper-bin"

@@ -4,6 +4,24 @@ By default, `omarchy-auto-update` runs in **`notify-only`** mode, which requires
 
 If you opt into **`download-only`** (pre-downloading packages) or **`auto-apply`** (unattended `omarchy-update` runs with optional pre-update Snapper/Btrfs snapshots), grant least-privilege access to only the specific commands needed.
 
+## Upgrading from an Earlier Sudoers Setup
+
+Earlier versions of this guide and `omarchy-auto-update print-sudoers` instructed users to grant passwordless sudo to `/usr/bin/checkupdates --download` (or `pacman -Syuw`). A normal plugin upgrade does **not** edit `/etc/sudoers.d/`, so that administrator-managed grant remains active until you revoke it.
+
+Before enabling unattended downloads through `/usr/local/libexec/omarchy-auto-update-download`, remove any previous `/usr/bin/checkupdates` (or `pacman -Syuw`) line with `visudo`:
+
+```sh
+sudo visudo -f /etc/sudoers.d/omarchy-auto-update
+```
+
+Delete the old `checkupdates` rule, replace it with the least-privilege helper rule below, save, and confirm the old grant is gone:
+
+```sh
+sudo -l
+```
+
+Verify that `/usr/bin/checkupdates` is no longer listed in your `sudo -l` output before enabling `download-only` mode.
+
 ## Option 1: Least-Privilege `sudoers.d` Rule
 
 Generate the exact snippet for your user:

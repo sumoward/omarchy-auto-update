@@ -14,7 +14,7 @@ Running system updates unattended on a laptop or metered hotspot is risky, while
 
 - **Three explicit modes**:
   - `notify-only` *(default)* — checks for pending updates and sends a desktop notification; zero root privileges required.
-  - `download-only` — pre-downloads pending packages (`checkupdates --download` from `pacman-contrib`, keeping the system pacman sync database untouched) so your next manual `omarchy-update` is instant.
+  - `download-only` — pre-downloads pending packages without touching the system pacman sync database (see [docs/polkit-sudoers.md](docs/polkit-sudoers.md); if upgrading from an earlier sudoers setup, revoke the old `/usr/bin/checkupdates --download` grant with `visudo` first) so your next manual `omarchy-update` is instant.
   - `auto-apply` — opt-in unattended `omarchy-update` run with optional pre-update Snapper/Btrfs snapshot creation and a least-privilege [polkit/sudoers setup guide](docs/polkit-sudoers.md).
 - **Safety guards evaluated before every run**:
   - **Battery guard** — skips when discharging on battery power (checks `/sys/class/power_supply`).
