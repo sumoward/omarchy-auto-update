@@ -245,7 +245,74 @@ class AutoUpdateCliTests(unittest.TestCase):
     def test_print_sudoers(self) -> None:
         res = self._run_cli("print-sudoers")
         self.assertEqual(res.returncode, 0)
-        self.assertIn("NOPASSWD: /usr/bin/pacman -Syuw --noconfirm", res.stdout)
+        self.assertIn("NOPASSWD: /usr/bin/checkupdates -d", res.stdout)
+        self.assertNotIn("pacman -Syuw", res.stdout)
+
+    def test_download_only_uses_checkupdates_and_never_pacman_syuw(self) -> None:
+        fake_bin = self.root / "fake-bin"
+        fake_bin.mkdir()
+        dl_log = self.root / "dl.log"
+        checkupdates = fake_bin / "checkupdates"
+        checkupdates.write_text(
+            f"#!/bin/sh\necho \"$*\" >> {dl_log}\necho 'linux 6.12 -> 6.13'\nexit 0\n",
+            encoding="utf-8",
+        )
+        checkupdates.chmod(0o755)
+
+        # Remove custom overrides so default download-only path runs checkupdates -d.
+        env = {
+            "PATH": str(fake_bin),
+            "OMARCHY_AUTO_UPDATE_CHECK_CMD": "",
+            "OMARCHY_AUTO_UPDATE_DOWNLOAD_CMD": "",
+        }
+        res = self._run_cli("run", "--mode", "download-only", "--force", "--json", env_overrides=env)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        entry = json.loads(res.stdout)
+        self.assertEqual(entry["status"], "downloaded")
+        log_lines = dl_log.read_text(encoding="utf-8").splitlines()
+        self.assertIn("-d", log_lines)
+
+    def test_timer_preserves_unmanaged_units_and_reports_systemctl_failure(self) -> None:
+        unit_dir = self.config_home / "systemd" / "user"
+        unit_dir.mkdir(parents=True, exist_ok=True)
+        timer_path = unit_dir / "omarchy-auto-update.timer"
+        custom_text = "[Unit]\nDescription=User custom timer\n"
+        timer_path.write_text(custom_text, encoding="utf-8")
+
+        # Install, enable, and uninstall must all refuse to touch the unmanaged unit.
+        for action in ("install", "enable", "uninstall"):
+            res = self._run_cli("timer", action, "--json")
+            self.assertEqual(res.returncode, 1, f"expected failure for {action}: {res.stdout}")
+            self.assertEqual(timer_path.read_text(encoding="utf-8"), custom_text)
+
+        # Clean up unmanaged file, install managed units, then verify systemctl failures are reported.
+        timer_path.unlink()
+        ok_install = self._run_cli("timer", "install", "--json")
+        self.assertEqual(ok_install.returncode, 0, ok_install.stderr)
+
+        fake_bin = self.root / "fail-systemctl-bin"
+        fake_bin.mkdir()
+        fake_systemctl = fake_bin / "systemctl"
+        fake_systemctl.write_text(
+            "#!/bin/sh\necho 'Failed to connect to user scope bus' >&2\nexit 1\n",
+            encoding="utf-8",
+        )
+        fake_systemctl.chmod(0o755)
+
+        fail_uninstall = self._run_cli(
+            "timer",
+            "uninstall",
+            "--json",
+            env_overrides={
+                "OMARCHY_AUTO_UPDATE_NO_SYSTEMCTL": "0",
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+            },
+        )
+        self.assertEqual(fail_uninstall.returncode, 1)
+        payload = json.loads(fail_uninstall.stdout)
+        self.assertFalse(payload["uninstalled"])
+        self.assertTrue(any("disable failed" in e for e in payload["errors"]))
+        self.assertTrue(any("daemon-reload failed" in e for e in payload["errors"]))
 
 
 if __name__ == "__main__":
