@@ -2,10 +2,12 @@
   "schemaVersion": 1,
   "id": "sumoward.auto-update",
   "name": "Auto Update",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "sumoward",
   "description": "Opt-in scheduled and safe unattended omarchy-update with battery, metered network, disk space, and Btrfs/Snapper snapshot guards.",
-  "kinds": ["bar-widget"],
+  "kinds": [
+    "bar-widget"
+  ],
   "entryPoints": {
     "barWidget": "AutoUpdate.qml"
   },
